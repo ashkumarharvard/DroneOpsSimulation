@@ -27,8 +27,8 @@ use serde::Serialize;
 
 /// Feasible designs listed after the best one.
 const ALTERNATIVES: usize = 5;
-/// Cheapest feasible designs flown through Monte Carlo trials, at most.
-const MAX_SIMULATED: usize = 12;
+/// Resolution of a design's cargo capacity.
+const CARGO_STEP_KG: f64 = 0.01;
 /// Heaviest cargo tried when finding a design's capacity.
 const MAX_CARGO_KG: f64 = 50.0;
 pub const UNRELIABLE: &str = "completes too few Monte Carlo gust trials";
@@ -64,34 +64,59 @@ fn sort_designs(designs: &mut [(Genome, DesignRow)]) {
     designs.sort_by(|a, b| search::rank(&a.1, &b.1));
 }
 
-/// Flies the cheapest feasible designs (sorted first) through Monte Carlo trials until one
-/// completes enough of them; the ones that do not are marked infeasible.
+/// Flies the feasible designs (sorted cheapest first) through Monte Carlo trials until the best
+/// and its alternatives complete enough of them; the ones that do not are marked infeasible.
+/// Pricier feasible designs are left untried (no `success_probability`).
 fn simulate(space: Space, designs: &mut [(Genome, DesignRow)], samples: &[FlightSample], rho: f64) {
-    for (g, row) in designs
-        .iter_mut()
-        .take_while(|(_, r)| r.feasible)
-        .take(MAX_SIMULATED)
-    {
+    let mut reliable = 0;
+    for (g, row) in designs.iter_mut().take_while(|(_, r)| r.feasible) {
+        if reliable > ALTERNATIVES {
+            return;
+        }
         let p = montecarlo::success_probability(&space.candidate(*g), samples, rho);
         row.success_probability = Some(p);
         if p >= montecarlo::REQUIRED_SUCCESS {
-            return;
+            reliable += 1;
+        } else {
+            row.feasible = false;
+            row.reason = UNRELIABLE.into();
         }
-        row.feasible = false;
-        row.reason = UNRELIABLE.into();
     }
 }
 
-/// Heaviest cargo design `g` can carry on the mission.
+/// Largest value in `[0, hi]`, to within `step`, at which `ok` holds (0 if none), assuming
+/// `ok` holds below any value where it holds.
+fn largest_below(ok: impl Fn(f64) -> bool, hi: f64, step: f64) -> f64 {
+    if ok(hi) {
+        return hi;
+    }
+    let (mut lo, mut hi) = (0.0, hi);
+    while hi - lo > step {
+        let mid = 0.5 * (lo + hi);
+        if ok(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+/// Heaviest cargo design `g` can carry on the mission, passing the nominal checks and the
+/// Monte Carlo gust trials.
 fn max_cargo(space: Space, g: Genome, req: &Requirements, samples: &[FlightSample]) -> f64 {
-    let flies = |cargo_kg: f64| {
-        let c = Candidate {
-            cargo_kg,
-            ..space.candidate(g)
-        };
-        search::evaluate(&c, req, samples).feasible
+    let with = |cargo_kg: f64| Candidate {
+        cargo_kg,
+        ..space.candidate(g)
     };
-    (tolerance::largest(flies, MAX_CARGO_KG) * 100.0).floor() / 100.0
+    let nominal = |kg: f64| search::evaluate(&with(kg), req, samples).feasible;
+    let reliable = |kg: f64| {
+        nominal(kg)
+            && montecarlo::success_probability(&with(kg), samples, req.min_air_density)
+                >= montecarlo::REQUIRED_SUCCESS
+    };
+    let upper = tolerance::largest(nominal, MAX_CARGO_KG);
+    (largest_below(reliable, upper, CARGO_STEP_KG) / CARGO_STEP_KG).floor() * CARGO_STEP_KG
 }
 
 fn check(samples: &[FlightSample], request: DesignRequest) -> Result<(), String> {
@@ -212,6 +237,14 @@ pub fn design(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn largest_below_finds_the_threshold_to_the_step() {
+        let at = largest_below(|x| x <= 1.234, 5.0, 0.01);
+        assert!(at <= 1.234 && 1.234 - at <= 0.01, "{at}");
+        assert_eq!(largest_below(|x| x <= 9.0, 5.0, 0.01), 5.0);
+        assert_eq!(largest_below(|_| false, 5.0, 0.01), 0.0);
+    }
 
     fn shipped_catalog() -> Catalog {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../catalog");
