@@ -694,7 +694,7 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(csv.lines().count(), summary.configurations + 1);
+        assert_eq!(csv.lines().count(), summary.evaluated + 1);
 
         // Renaming keeps the weather and design; changing the box removes them.
         let mut renamed = t.clone();

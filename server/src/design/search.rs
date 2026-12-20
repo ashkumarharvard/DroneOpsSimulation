@@ -1,12 +1,11 @@
 //! Evaluating every combination of catalog parts on a mission and ranking them by cost.
 
-use super::bemt::PropTable;
-use super::candidate::{AvionicsTotal, Candidate, ROTORS};
+use super::candidate::{Candidate, ROTORS};
 use super::electric::usable_energy_wh;
 use super::flight::G;
-use super::mission::fly;
+use super::mission::{fly, CURRENT_LIMIT, ROTOR_LIMIT};
 use super::tolerance::{gust_tolerance, vertical_gust_tolerance};
-use crate::drone::{Catalog, DesignRow, Requirements};
+use crate::drone::{DesignRow, Requirements};
 use crate::planner::FlightSample;
 use std::collections::HashMap;
 
@@ -16,6 +15,9 @@ pub const LOW_THRUST: &str = "thrust-to-weight below 2";
 pub const LOW_GUST: &str = "cannot hold against the mission's gusts";
 pub const LOW_VERTICAL_GUST: &str = "cannot hold altitude in the mission's vertical gusts";
 pub const LOW_ENERGY: &str = "battery too small for the mission";
+/// Penalty, in dollars, per check a design fails short of feasible; it ranks any feasible
+/// design above every infeasible one.
+const STAGE_PENALTY_USD: f64 = 10_000.0;
 
 fn round(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
@@ -84,43 +86,49 @@ fn check_gusts(c: &Candidate, req: &Requirements, row: &mut DesignRow) -> Result
     Ok(())
 }
 
-/// Every combination of one frame, motor, ESC, propeller and battery (four of each rotor part).
-pub fn candidates<'a>(
-    catalog: &'a Catalog,
-    tables: &'a [PropTable],
-    avionics: &'a AvionicsTotal,
-) -> Vec<Candidate<'a>> {
-    let mut all = Vec::new();
-    for frame in &catalog.frames {
-        for motor in &catalog.motors {
-            for esc in &catalog.escs {
-                for (prop, table) in catalog.propellers.iter().zip(tables) {
-                    for battery in &catalog.batteries {
-                        all.push(Candidate {
-                            frame,
-                            motor,
-                            esc,
-                            prop,
-                            table,
-                            battery,
-                            avionics,
-                        });
-                    }
-                }
-            }
-        }
+/// How far `have` falls short of `need`, as a share of `need` (1 when unknown).
+fn shortfall(have: Option<f64>, need: f64) -> f64 {
+    match have {
+        Some(h) if need > 0.0 => (1.0 - h / need).clamp(0.0, 1.0),
+        _ => 1.0,
     }
-    all
 }
 
-/// Feasible designs first, then by cost and mass.
-pub fn sort_rows(rows: &mut [DesignRow]) {
-    rows.sort_by(|a, b| {
-        b.feasible
-            .cmp(&a.feasible)
-            .then(a.cost_usd.total_cmp(&b.cost_usd))
-            .then(a.mass_kg.total_cmp(&b.mass_kg))
-    });
+/// How many checks a failed design is from feasible (the later the check it fails, the
+/// closer), and how far it falls short of passing that check.
+fn failure_distance(row: &DesignRow, req: &Requirements) -> (f64, f64) {
+    match row.reason.as_str() {
+        LOW_ENERGY => (
+            1.0,
+            shortfall(row.usable_energy_wh, row.energy_wh.unwrap_or(0.0)),
+        ),
+        ROTOR_LIMIT | CURRENT_LIMIT => (2.0, 1.0),
+        LOW_VERTICAL_GUST => (
+            3.0,
+            shortfall(row.vertical_gust_tolerance_ms, req.vertical_gust_ms),
+        ),
+        LOW_GUST => (4.0, shortfall(row.gust_tolerance_ms, req.gust_ms)),
+        LOW_THRUST => (5.0, shortfall(row.thrust_to_weight, MIN_THRUST_TO_WEIGHT)),
+        _ => (6.0, 1.0),
+    }
+}
+
+/// What the genetic algorithm minimizes: the cost of a feasible design, or the cost plus a
+/// penalty that shrinks as an infeasible design gets closer to feasible.
+pub fn fitness(row: &DesignRow, req: &Requirements) -> f64 {
+    if row.feasible {
+        return row.cost_usd;
+    }
+    let (stage, short) = failure_distance(row, req);
+    row.cost_usd + STAGE_PENALTY_USD * (stage + short)
+}
+
+/// Orders feasible designs first, then by cost and mass.
+pub fn rank(a: &DesignRow, b: &DesignRow) -> std::cmp::Ordering {
+    b.feasible
+        .cmp(&a.feasible)
+        .then(a.cost_usd.total_cmp(&b.cost_usd))
+        .then(a.mass_kg.total_cmp(&b.mass_kg))
 }
 
 /// How many designs failed for each reason, most common first.
@@ -201,7 +209,7 @@ mod tests {
             row(false, 5.0, "b"),
             row(false, 6.0, "a"),
         ];
-        sort_rows(&mut rows);
+        rows.sort_by(rank);
         assert_eq!(rows[0].cost_usd, 30.0);
         assert_eq!(rows[1].cost_usd, 50.0);
         assert!(!rows[2].feasible);
@@ -212,17 +220,37 @@ mod tests {
     }
 
     #[test]
-    fn candidates_cover_every_combination() {
-        let parts = Parts::quad_450();
-        let catalog = Catalog {
-            propellers: vec![parts.prop.clone(); 2],
-            motors: vec![parts.motor.clone(); 3],
-            escs: vec![parts.esc.clone()],
-            batteries: vec![parts.battery.clone(); 2],
-            frames: vec![parts.frame.clone(); 2],
-            avionics: Vec::new(),
+    fn fitness_ranks_feasible_first_then_nearly_feasible() {
+        let req = Requirements {
+            gust_ms: 10.0,
+            vertical_gust_ms: 2.0,
+            min_air_density: 1.1,
+            duration_s: 600.0,
         };
-        let tables = vec![parts.table.clone(), parts.table.clone()];
-        assert_eq!(candidates(&catalog, &tables, &parts.avionics).len(), 24);
+        let row = |feasible, reason: &str, cost_usd| DesignRow {
+            feasible,
+            reason: reason.into(),
+            cost_usd,
+            ..DesignRow::default()
+        };
+        let ok = row(true, "", 900.0);
+        assert_eq!(fitness(&ok, &req), 900.0);
+        let short_energy = DesignRow {
+            energy_wh: Some(100.0),
+            usable_energy_wh: Some(90.0),
+            ..row(false, LOW_ENERGY, 300.0)
+        };
+        let weak = DesignRow {
+            gust_tolerance_ms: Some(5.0),
+            ..row(false, LOW_GUST, 300.0)
+        };
+        let weaker = DesignRow {
+            gust_tolerance_ms: Some(2.0),
+            ..row(false, LOW_GUST, 300.0)
+        };
+        let misfit = row(false, "propeller does not fit the frame", 100.0);
+        let order = [&ok, &short_energy, &weak, &weaker, &misfit].map(|r| fitness(r, &req));
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
+        assert!((fitness(&short_energy, &req) - (300.0 + STAGE_PENALTY_USD * 1.1)).abs() < 1e-6);
     }
 }

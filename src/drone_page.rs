@@ -26,6 +26,16 @@ fn plannable(trips: &[Trip]) -> Vec<Trip> {
         .collect()
 }
 
+/// Cargo in kilograms from the input, if it is a valid amount.
+fn parse_cargo(text: &str) -> Option<f64> {
+    let kg: f64 = text.trim().parse().ok()?;
+    (kg.is_finite() && (0.0..=50.0).contains(&kg)).then_some(kg)
+}
+
+fn percent(p: Option<f64>) -> String {
+    p.map_or("–".into(), |p| format!("{:.0}%", 100.0 * p))
+}
+
 fn catalog_text(c: &Catalog) -> String {
     format!(
         "{} frames, {} motors, {} ESCs, {} propellers, {} batteries, {} avionics items",
@@ -91,6 +101,8 @@ pub fn DronePage() -> Element {
 fn DesignPanel(id: String) -> Element {
     let mut busy = use_signal(|| false);
     let mut error = use_signal(|| None::<String>);
+    let mut cargo_text = use_signal(|| "0".to_string());
+    let cargo = parse_cargo(&cargo_text());
     let mut design = use_resource(use_reactive!(
         |id| async move { api::get_design(&id).await }
     ));
@@ -100,9 +112,10 @@ fn DesignPanel(id: String) -> Element {
         move |_| {
             let id = id.clone();
             async move {
+                let Some(cargo_kg) = cargo else { return };
                 busy.set(true);
                 error.set(None);
-                let result = api::design_drone(&id).await;
+                let result = api::design_drone(&id, cargo_kg).await;
                 busy.set(false);
                 match result {
                     Ok(_) => design.restart(),
@@ -115,16 +128,29 @@ fn DesignPanel(id: String) -> Element {
     let state = design.read().clone();
     rsx! {
         div { class: "row actions",
+            label { class: "inline", r#for: "cargo",
+                "Cargo (kg)"
+                input {
+                    id: "cargo",
+                    r#type: "number",
+                    min: "0",
+                    max: "50",
+                    step: "0.1",
+                    class: if cargo.is_none() { "invalid" },
+                    value: "{cargo_text}",
+                    oninput: move |e| cargo_text.set(e.value()),
+                }
+            }
             button {
                 class: "primary",
-                disabled: busy(),
+                disabled: busy() || cargo.is_none(),
                 title: "Evaluate every combination of catalog parts on the trip's planned path",
                 onclick: run,
                 "Design drone"
             }
         }
         if busy() {
-            p { class: "hint", role: "status", "Flying every combination of parts through the mission…" }
+            p { class: "hint", role: "status", "Searching part combinations (genetic algorithm), then flying the best through random gusts…" }
         }
         if let Some(e) = error() {
             div { class: "error", "{e}" }
@@ -145,7 +171,10 @@ fn DesignView(id: String, summary: DesignSummary) -> Element {
     let s = summary;
     rsx! {
         p { class: "muted",
-            "Designed {s.created}: {s.feasible} of {s.configurations} combinations fly the mission."
+            "Designed {s.created} for {s.cargo_kg} kg of cargo. The genetic algorithm evaluated "
+            "{s.evaluated} of {s.configurations} combinations in {s.generations} generations; "
+            "{s.feasible} fly the mission. The cheapest are flown {s.trials} times through random "
+            "gusts and must complete {percent(Some(s.required_success))} of them."
         }
         RequirementsView { r: s.requirements }
         match (s.best.clone(), s.parts.clone()) {
@@ -218,7 +247,9 @@ fn BestDesign(best: DesignRow, parts: Parts) -> Element {
         }
         table { class: "plan",
             tbody {
-                tr { td { "Takeoff mass" } td { "{best.mass_kg:.3} kg" } }
+                tr { td { "Takeoff mass (with cargo)" } td { "{best.mass_kg:.3} kg" } }
+                tr { td { title: "Share of Monte Carlo flights through random gusts that complete the mission", "Mission success" } td { {percent(best.success_probability)} } }
+                tr { td { "Cargo capacity on this mission" } td { "{opt(best.max_cargo_kg, 2)} kg" } }
                 tr { td { "Thrust-to-weight" } td { {opt(best.thrust_to_weight, 2)} } }
                 tr { td { "Hover speed" } td { "{opt(best.hover_rpm, 0)} rpm" } }
                 tr { td { "Highest rotor speed" } td { "{opt(best.max_rpm, 0)} rpm" } }
@@ -249,7 +280,7 @@ fn Alternatives(rows: Vec<DesignRow>) -> Element {
         div { class: "section-title", span { "Next cheapest" } }
         table { class: "plan",
             thead {
-                tr { th { "Cost" } th { "Motor" } th { "Prop" } th { "Battery" } }
+                tr { th { "Cost" } th { "Motor" } th { "Prop" } th { "Battery" } th { title: "Cargo capacity, kg", "Cargo" } }
             }
             tbody {
                 for (k, r) in rows.iter().enumerate() {
@@ -258,6 +289,7 @@ fn Alternatives(rows: Vec<DesignRow>) -> Element {
                         td { "{r.motor}" }
                         td { "{r.propeller}" }
                         td { "{r.battery}" }
+                        td { {opt(r.max_cargo_kg, 1)} }
                     }
                 }
             }
@@ -291,6 +323,16 @@ mod tests {
         assert_eq!(opt(Some(1.234), 1), "1.2");
         assert_eq!(opt(None, 1), "–");
         assert_eq!(usd(612.5), "$612.50");
+    }
+
+    #[test]
+    fn cargo_must_be_a_sensible_weight() {
+        assert_eq!(parse_cargo(" 1.5 "), Some(1.5));
+        assert_eq!(parse_cargo("0"), Some(0.0));
+        assert_eq!(parse_cargo("-1"), None);
+        assert_eq!(parse_cargo("80"), None);
+        assert_eq!(parse_cargo("heavy"), None);
+        assert_eq!(percent(Some(0.955)), "96%");
     }
 
     #[test]

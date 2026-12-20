@@ -2,9 +2,10 @@
 //! planned mission with its CSV files.
 
 use super::{internal, ApiResult, Store};
-use crate::design::{self, catalog};
-use crate::drone::{Catalog, DesignSummary};
+use crate::design::{self, catalog, DesignOutput};
+use crate::drone::{Catalog, DesignRequest, DesignSummary};
 use crate::planner::PlannedTrip;
+use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
@@ -86,35 +87,49 @@ pub async fn get_design(
     serde_json::from_slice(&bytes).map(Json).map_err(internal)
 }
 
-/// Designs the cheapest drone that flies the trip's planned mission.
-pub async fn run_design(
-    State(store): State<Arc<Store>>,
-    Path(id): Path<String>,
-) -> ApiResult<Json<DesignSummary>> {
-    let dir = trip_design_dir(&store, id.clone()).await?;
-    let mission_path = dir.join(MISSION_FILE);
-    let mission_bytes = {
-        let path = mission_path.clone();
-        store
-            .run(false, move |_| {
-                read_if_present(&path)?.ok_or_else(no_mission)
-            })
-            .await?
-    };
-    let mission: PlannedTrip = serde_json::from_slice(&mission_bytes).map_err(internal)?;
-    let catalog_dir = store.catalog_dir.clone();
-    let out = tokio::task::spawn_blocking(move || {
+/// The design request in a JSON body; an empty body asks for no cargo.
+fn parse_request(body: &[u8]) -> ApiResult<DesignRequest> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(DesignRequest::default());
+    }
+    serde_json::from_slice(body).map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+}
+
+/// The saved mission's bytes for a trip, as read under the trips lock.
+async fn load_mission(store: &Arc<Store>, path: PathBuf) -> ApiResult<Vec<u8>> {
+    store
+        .run(false, move |_| {
+            read_if_present(&path)?.ok_or_else(no_mission)
+        })
+        .await
+}
+
+/// Designs off the async runtime, from the catalog as it is on disk now.
+async fn compute(
+    catalog_dir: PathBuf,
+    mission: PlannedTrip,
+    request: DesignRequest,
+) -> ApiResult<DesignOutput> {
+    tokio::task::spawn_blocking(move || {
         let catalog = catalog::load(&catalog_dir)?;
         let created = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-        design::design(&catalog, &mission.samples, created)
+        design::design(&catalog, &mission.samples, request, created)
     })
     .await
     .map_err(internal)?
-    .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))?;
-    let summary = out.summary.clone();
-    // Saved under the trips lock, and only if the mission was not replaced or removed meanwhile.
+    .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))
+}
+
+/// Saves a design under the trips lock, only if the mission was not replaced or removed meanwhile.
+async fn save_design(
+    store: &Arc<Store>,
+    dir: PathBuf,
+    mission_bytes: Vec<u8>,
+    out: DesignOutput,
+) -> ApiResult<()> {
     store
         .run(false, move |_| {
+            let mission_path = dir.join(MISSION_FILE);
             if read_if_present(&mission_path)?.as_deref() != Some(&mission_bytes[..]) {
                 return Err((
                     StatusCode::CONFLICT,
@@ -132,7 +147,22 @@ pub async fn run_design(
             }
             replace_dir(&dir, &files)
         })
-        .await?;
+        .await
+}
+
+/// Designs the cheapest drone that flies the trip's planned mission with the requested cargo.
+pub async fn run_design(
+    State(store): State<Arc<Store>>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> ApiResult<Json<DesignSummary>> {
+    let request = parse_request(&body)?;
+    let dir = trip_design_dir(&store, id.clone()).await?;
+    let mission_bytes = load_mission(&store, dir.join(MISSION_FILE)).await?;
+    let mission: PlannedTrip = serde_json::from_slice(&mission_bytes).map_err(internal)?;
+    let out = compute(store.catalog_dir.clone(), mission, request).await?;
+    let summary = out.summary.clone();
+    save_design(&store, dir, mission_bytes, out).await?;
     Ok(Json(summary))
 }
 
@@ -174,6 +204,17 @@ pub async fn get_rotor_speeds(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_the_cargo_request() {
+        assert_eq!(parse_request(b"").unwrap().cargo_kg, 0.0);
+        assert_eq!(parse_request(b"{}").unwrap().cargo_kg, 0.0);
+        assert_eq!(
+            parse_request(br#"{"cargo_kg":1.25}"#).unwrap().cargo_kg,
+            1.25
+        );
+        assert!(parse_request(b"cargo").is_err());
+    }
 
     #[test]
     fn replacing_a_directory_drops_old_files() {

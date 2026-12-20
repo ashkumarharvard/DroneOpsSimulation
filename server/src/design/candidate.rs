@@ -34,13 +34,16 @@ pub struct Candidate<'a> {
     pub table: &'a PropTable,
     pub battery: &'a Battery,
     pub avionics: &'a AvionicsTotal,
+    pub cargo_kg: f64,
 }
 
 impl Candidate<'_> {
+    /// Takeoff mass, cargo included.
     pub fn mass_kg(&self) -> f64 {
         let per_rotor = self.motor.mass_g + self.esc.mass_g + self.prop.mass_g;
         (self.frame.mass_g + ROTORS * per_rotor + self.battery.mass_g) / 1000.0
             + self.avionics.mass_kg
+            + self.cargo_kg
     }
 
     pub fn cost_usd(&self) -> f64 {
@@ -151,6 +154,7 @@ pub mod tests {
                 table: &self.table,
                 battery: &self.battery,
                 avionics: &self.avionics,
+                cargo_kg: 0.0,
             }
         }
     }
@@ -165,6 +169,9 @@ pub mod tests {
         assert!((c.cost_usd() - cost).abs() < 1e-9);
         assert_eq!(c.row().motor, "mn2212");
         assert!(c.compatibility().is_ok());
+        let loaded = Candidate { cargo_kg: 0.5, ..c };
+        assert!((loaded.mass_kg() - mass - 0.5).abs() < 1e-12);
+        assert_eq!(loaded.cost_usd(), c.cost_usd());
     }
 
     #[test]

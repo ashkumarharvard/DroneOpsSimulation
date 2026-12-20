@@ -126,6 +126,11 @@ pub struct DesignRow {
     pub usable_energy_wh: Option<f64>,
     pub peak_motor_current_a: Option<f64>,
     pub max_rpm: Option<f64>,
+    /// Share of Monte Carlo flights through random gusts and turbulence that complete the
+    /// mission (only for designs that were simulated).
+    pub success_probability: Option<f64>,
+    /// Heaviest cargo the design can carry on the mission (only for the designs listed).
+    pub max_cargo_kg: Option<f64>,
 }
 
 /// What the mission asks of any drone that flies it.
@@ -149,13 +154,29 @@ pub struct Parts {
     pub battery: Battery,
 }
 
+/// What to design for.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct DesignRequest {
+    /// Cargo carried on the whole mission, on top of the drone and its avionics.
+    #[serde(default)]
+    pub cargo_kg: f64,
+}
+
 /// Result of a design search for a trip's planned mission.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DesignSummary {
     /// When the search ran, ISO 8601 UTC.
     pub created: String,
+    pub cargo_kg: f64,
+    /// Possible combinations of catalog parts.
     pub configurations: usize,
+    /// Combinations the genetic algorithm evaluated, and how many of those fly the mission.
+    pub evaluated: usize,
+    pub generations: usize,
     pub feasible: usize,
+    /// Monte Carlo flights per simulated design, and the success rate the design must reach.
+    pub trials: usize,
+    pub required_success: f64,
     pub requirements: Requirements,
     /// The cheapest feasible design and its parts.
     pub best: Option<DesignRow>,

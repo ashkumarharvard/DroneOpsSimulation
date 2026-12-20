@@ -1,6 +1,6 @@
 //! Client for the trips server (`server/`), which keeps every trip in one JSON file.
 
-use crate::drone::{Catalog, DesignSummary};
+use crate::drone::{Catalog, DesignRequest, DesignSummary};
 use crate::planning::{FlightPlan, WeatherSummary};
 use crate::trips::{self, Trip};
 use gloo_net::http::{Request, RequestBuilder, Response};
@@ -107,7 +107,17 @@ pub async fn get_design(id: &str) -> Result<Option<DesignSummary>, String> {
     }
 }
 
-/// Designs the cheapest drone, from the catalog, that flies a trip's planned path.
-pub async fn design_drone(id: &str) -> Result<DesignSummary, String> {
-    parse(send(Request::post(&design_url(id)), None).await?).await
+/// Designs the cheapest drone, from the catalog, that flies a trip's planned path with `cargo_kg`.
+pub async fn design_drone(id: &str, cargo_kg: f64) -> Result<DesignSummary, String> {
+    let request = Request::post(&design_url(id))
+        .json(&DesignRequest { cargo_kg })
+        .map_err(|e| e.to_string())?;
+    let response = request
+        .send()
+        .await
+        .map_err(|_| "Trips server is not reachable".to_string())?;
+    if !response.ok() {
+        return Err(response.text().await.unwrap_or_default());
+    }
+    parse(response).await
 }

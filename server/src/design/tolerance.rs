@@ -35,8 +35,16 @@ pub fn required_vertical_gust(s: &FlightSample) -> f64 {
     3.0 * dryden_sigmas(wind_speed(s), s.agl_m).1
 }
 
+/// Dryden low-altitude turbulence length scales (MIL-F-8785C) at `agl_m`: (horizontal,
+/// vertical), in meters.
+pub fn dryden_lengths(agl_m: f64) -> (f64, f64) {
+    let h_ft = (agl_m * FT_PER_M).clamp(10.0, 1000.0);
+    let l_u = h_ft / (0.177 + 0.000_823 * h_ft).powf(1.2);
+    (l_u / FT_PER_M, h_ft / FT_PER_M)
+}
+
 /// Largest value in `[0, max]` passing `ok` (assumed to pass below some threshold only).
-fn largest(ok: impl Fn(f64) -> bool, max: f64) -> f64 {
+pub fn largest(ok: impl Fn(f64) -> bool, max: f64) -> f64 {
     if !ok(0.0) {
         return 0.0;
     }
@@ -115,6 +123,14 @@ mod tests {
         // At 164 ft: sigma_u = sigma_w / (0.177 + 0.000823 * 164)^0.4, about 1.6 sigma_w.
         assert!((su - 1.0 / (0.177f64 + 0.000_823 * 50.0 / 0.3048).powf(0.4)).abs() < 1e-12);
         assert!(su > sw);
+    }
+
+    #[test]
+    fn dryden_lengths_grow_with_height() {
+        let (lu, lw) = dryden_lengths(50.0);
+        assert!((lw - 50.0).abs() < 1e-9);
+        assert!(lu > 150.0 && lu < 250.0, "{lu}");
+        assert!(dryden_lengths(100.0).0 > lu);
     }
 
     #[test]
