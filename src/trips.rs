@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 pub const FILE_FORMAT_VERSION: u32 = 1;
 /// A trip needs more than one waypoint.
 pub const MIN_WAYPOINTS: usize = 2;
+/// How far a trip's bounding box extends beyond its outermost waypoints.
+pub const BOX_MARGIN_M: f64 = 1_000.0;
 
 const WGS84_A: f64 = 6_378_137.0;
 const WGS84_E2: f64 = 6.694_379_990_14e-3;
@@ -121,38 +123,68 @@ pub fn centroid(waypoints: &[Waypoint]) -> Option<LatLon> {
     })
 }
 
+/// Meters per degree of latitude and of longitude at `lat` on the WGS84 ellipsoid.
+fn meters_per_degree(lat: f64) -> (f64, f64) {
+    let rad = std::f64::consts::PI / 180.0;
+    let lat = lat * rad;
+    let s = 1.0 - WGS84_E2 * lat.sin().powi(2);
+    let meridional = WGS84_A * (1.0 - WGS84_E2) / s.powf(1.5);
+    let prime_vertical = WGS84_A / s.sqrt();
+    (meridional * rad, prime_vertical * lat.cos() * rad)
+}
+
+fn wrap_lon(lon: f64) -> f64 {
+    (lon + 540.0).rem_euclid(360.0) - 180.0
+}
+
+/// The smallest north-aligned square around all the waypoints that extends `margin_m` beyond the
+/// outermost ones on every side.
+pub fn enclosing_square(waypoints: &[Waypoint], margin_m: f64) -> Option<BoundingBox> {
+    let reference = centroid(waypoints)?;
+    let (m_lat, m_lon) = meters_per_degree(reference.lat);
+    let (mut south, mut north) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut west, mut east) = (f64::INFINITY, f64::NEG_INFINITY);
+    for w in waypoints {
+        let y = (w.lat - reference.lat) * m_lat;
+        let x = wrap_lon(w.lon - reference.lon) * m_lon;
+        (south, north) = (south.min(y), north.max(y));
+        (west, east) = (west.min(x), east.max(x));
+    }
+    Some(BoundingBox {
+        center_lat: reference.lat + (south + north) / 2.0 / m_lat,
+        center_lon: wrap_lon(reference.lon + (west + east) / 2.0 / m_lon),
+        side_m: (north - south).max(east - west) + 2.0 * margin_m,
+    })
+}
+
 /// Corners (SW, SE, NE, NW) of a north-aligned square with sides of `side_m` meters, centered on `center`.
 pub fn square_corners(center: LatLon, side_m: f64) -> Result<[LatLon; 4], String> {
     if !(side_m.is_finite() && side_m > 0.0) {
         return Err("Bounding box side must be a positive number of meters".into());
     }
     let half = side_m / 2.0;
-    let lat = center.lat.to_radians();
-    let s = 1.0 - WGS84_E2 * lat.sin().powi(2);
-    let meridional = WGS84_A * (1.0 - WGS84_E2) / s.powf(1.5);
-    let prime_vertical = WGS84_A / s.sqrt();
-    let dlat = (half / meridional).to_degrees();
-    let dlon = (half / (prime_vertical * lat.cos())).to_degrees();
+    let (m_lat, m_lon) = meters_per_degree(center.lat);
+    let dlat = half / m_lat;
+    let dlon = half / m_lon;
     if center.lat + dlat >= 90.0 || center.lat - dlat <= -90.0 || dlon >= 180.0 {
         return Err("Bounding box is too large for this location".into());
     }
-    let wrap = |lon: f64| (lon + 540.0).rem_euclid(360.0) - 180.0;
     Ok([
         LatLon {
             lat: center.lat - dlat,
-            lon: wrap(center.lon - dlon),
+            lon: wrap_lon(center.lon - dlon),
         },
         LatLon {
             lat: center.lat - dlat,
-            lon: wrap(center.lon + dlon),
+            lon: wrap_lon(center.lon + dlon),
         },
         LatLon {
             lat: center.lat + dlat,
-            lon: wrap(center.lon + dlon),
+            lon: wrap_lon(center.lon + dlon),
         },
         LatLon {
             lat: center.lat + dlat,
-            lon: wrap(center.lon - dlon),
+            lon: wrap_lon(center.lon - dlon),
         },
     ])
 }
@@ -243,6 +275,55 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn enclosing_square_extends_margin_beyond_outer_waypoints() {
+        // 4 km east-west, ~2.2 km north-south around Manhattan.
+        let points = [wp(40.74, -74.00), wp(40.76, -73.98), wp(40.75, -73.9527)];
+        let b = enclosing_square(&points, 1000.0).unwrap();
+        let [sw, _, ne, _] = square_corners(
+            LatLon {
+                lat: b.center_lat,
+                lon: b.center_lon,
+            },
+            b.side_m,
+        )
+        .unwrap();
+        let west_gap = haversine_m(
+            LatLon {
+                lat: 40.75,
+                lon: sw.lon,
+            },
+            LatLon {
+                lat: 40.75,
+                lon: -74.00,
+            },
+        );
+        let east_gap = haversine_m(
+            LatLon {
+                lat: 40.75,
+                lon: -73.9527,
+            },
+            LatLon {
+                lat: 40.75,
+                lon: ne.lon,
+            },
+        );
+        for gap in [west_gap, east_gap] {
+            assert!((gap - 1000.0).abs() < 10.0, "gap {gap}");
+        }
+        for p in points {
+            assert!(p.lat > sw.lat && p.lat < ne.lat && p.lon > sw.lon && p.lon < ne.lon);
+        }
+        assert!(enclosing_square(&[], 1000.0).is_none());
+    }
+
+    #[test]
+    fn enclosing_square_handles_antimeridian() {
+        let b = enclosing_square(&[wp(0.0, 179.99), wp(0.0, -179.99)], 1000.0).unwrap();
+        assert!((b.side_m - 4226.4).abs() < 5.0, "side {}", b.side_m);
+        assert!((b.center_lon.abs() - 180.0).abs() < 1e-6);
     }
 
     #[test]

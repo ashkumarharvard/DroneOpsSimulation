@@ -9,7 +9,6 @@ use dioxus::prelude::*;
 
 /// Where the trips server keeps the trips (see `server/`).
 const DATA_FILE: &str = "data/trips.json";
-const DEFAULT_BOX_SIDE_M: &str = "500";
 
 /// Trip state kept by the shell so it survives page navigation.
 #[derive(Clone, Copy)]
@@ -72,7 +71,6 @@ async fn upload_legacy_trips(server: &mut Vec<Trip>) -> Result<(), String> {
 enum ClickMode {
     Off,
     Waypoints,
-    BoxCenter,
 }
 
 #[derive(Clone, PartialEq)]
@@ -112,13 +110,6 @@ fn now_iso() -> String {
     js_sys::Date::new_0().to_iso_string().into()
 }
 
-fn parse_side(text: &str) -> Result<f64, String> {
-    match text.trim().parse::<f64>() {
-        Ok(side) if side.is_finite() && side > 0.0 => Ok(side),
-        _ => Err("Bounding box side must be a positive number of meters".into()),
-    }
-}
-
 fn box_corners(b: &BoundingBox) -> Result<[LatLon; 4], String> {
     trips::square_corners(
         LatLon {
@@ -143,6 +134,21 @@ fn overlay_for(trip: &Trip) -> TripOverlay {
     }
 }
 
+/// The trip's bounding box: 1 km beyond its outermost waypoints, once it has enough of them.
+fn box_for(waypoints: &[Waypoint]) -> Option<BoundingBox> {
+    if waypoints.len() < trips::MIN_WAYPOINTS {
+        return None;
+    }
+    trips::enclosing_square(waypoints, trips::BOX_MARGIN_M)
+}
+
+/// Keeps a drawn bounding box fitted to the waypoints after they change.
+fn refit_box(trip: &mut Trip) {
+    if trip.bounding_box.is_some() {
+        trip.bounding_box = box_for(&trip.waypoints);
+    }
+}
+
 /// Whether the draft differs from its saved version (or, for a new trip, has any content).
 fn has_unsaved_changes(trips: &[Trip], draft: &Trip) -> bool {
     match trips.iter().find(|t| t.id == draft.id) {
@@ -164,14 +170,6 @@ pub fn TripData() -> Element {
     let mut status = map.status;
 
     let mut mode = use_signal(|| ClickMode::Off);
-    let mut box_side = use_signal(|| {
-        draft
-            .peek()
-            .as_ref()
-            .and_then(|t| t.bounding_box)
-            .map(|b| b.side_m.to_string())
-            .unwrap_or_else(|| DEFAULT_BOX_SIDE_M.into())
-    });
     let mut notice = use_signal(|| None::<Notice>);
     let mut fly_after_draw = use_signal(|| false);
 
@@ -181,23 +179,11 @@ pub fn TripData() -> Element {
             return;
         }
         draft.with_mut(|d| {
-            let Some(trip) = d else { return };
-            match current {
-                ClickMode::Waypoints => trip.waypoints.push(wp),
-                ClickMode::BoxCenter => {
-                    let side_m = parse_side(&box_side.peek()).unwrap_or(500.0);
-                    trip.bounding_box = Some(BoundingBox {
-                        center_lat: wp.lat,
-                        center_lon: wp.lon,
-                        side_m,
-                    });
-                }
-                ClickMode::Off => {}
+            if let Some(trip) = d {
+                trip.waypoints.push(wp);
+                refit_box(trip);
             }
         });
-        if current == ClickMode::BoxCenter {
-            mode.set(ClickMode::Off);
-        }
     });
 
     use_effect(move || click_handler.set(Some(on_map_click)));
@@ -232,7 +218,6 @@ pub fn TripData() -> Element {
         }
         let name = format!("Trip {}", trips.peek().len() + 1);
         draft.set(Some(Trip::new(new_trip_id(), name)));
-        box_side.set(DEFAULT_BOX_SIDE_M.into());
         mode.set(ClickMode::Waypoints);
         notice.set(None);
     };
@@ -244,11 +229,6 @@ pub fn TripData() -> Element {
         let Some(trip) = trips.peek().iter().find(|t| t.id == id).cloned() else {
             return;
         };
-        box_side.set(
-            trip.bounding_box
-                .map(|b| b.side_m.to_string())
-                .unwrap_or_else(|| DEFAULT_BOX_SIDE_M.into()),
-        );
         draft.set(Some(trip));
         mode.set(ClickMode::Off);
         notice.set(None);
@@ -323,57 +303,15 @@ pub fn TripData() -> Element {
         }
     };
 
-    let on_side_input = move |evt: FormEvent| {
-        let text = evt.value();
-        if let Ok(side_m) = parse_side(&text) {
-            draft.with_mut(|d| {
-                if let Some(b) = d.as_mut().and_then(|t| t.bounding_box.as_mut()) {
-                    b.side_m = side_m;
-                }
-            });
-        }
-        box_side.set(text);
-    };
-
-    let add_box = move |_| {
-        let side_m = match parse_side(&box_side.peek()) {
-            Ok(side) => side,
-            Err(e) => {
-                notice.set(Notice::error(e));
-                return;
+    let toggle_box = move |_| {
+        draft.with_mut(|d| {
+            if let Some(t) = d {
+                t.bounding_box = match t.bounding_box {
+                    Some(_) => None,
+                    None => box_for(&t.waypoints),
+                };
             }
-        };
-        let center = draft
-            .peek()
-            .as_ref()
-            .and_then(|t| trips::centroid(&t.waypoints));
-        match center {
-            Some(c) => draft.with_mut(|d| {
-                if let Some(t) = d {
-                    t.bounding_box = Some(BoundingBox {
-                        center_lat: c.lat,
-                        center_lon: c.lon,
-                        side_m,
-                    });
-                }
-            }),
-            None => mode.set(ClickMode::BoxCenter),
-        }
-    };
-
-    let center_on_waypoints = move |_| {
-        let center = draft
-            .peek()
-            .as_ref()
-            .and_then(|t| trips::centroid(&t.waypoints));
-        if let Some(c) = center {
-            draft.with_mut(|d| {
-                if let Some(b) = d.as_mut().and_then(|t| t.bounding_box.as_mut()) {
-                    b.center_lat = c.lat;
-                    b.center_lon = c.lon;
-                }
-            });
-        }
+        });
     };
 
     if !dialog_open() {
@@ -450,7 +388,6 @@ pub fn TripData() -> Element {
                         TripEditor {
                             trip,
                             mode: mode(),
-                            box_side: box_side(),
                             on_name: move |name: String| draft.with_mut(|d| {
                                 if let Some(t) = d {
                                     t.name = name;
@@ -468,28 +405,17 @@ pub fn TripData() -> Element {
                                 if let Some(t) = d {
                                     if i < t.waypoints.len() {
                                         t.waypoints.remove(i);
+                                        refit_box(t);
                                     }
                                 }
                             }),
                             on_clear_waypoints: move |_| draft.with_mut(|d| {
                                 if let Some(t) = d {
                                     t.waypoints.clear();
+                                    t.bounding_box = None;
                                 }
                             }),
-                            on_side_input,
-                            on_add_box: add_box,
-                            on_remove_box: move |_| {
-                                if mode() == ClickMode::BoxCenter {
-                                    mode.set(ClickMode::Off);
-                                }
-                                draft.with_mut(|d| {
-                                    if let Some(t) = d {
-                                        t.bounding_box = None;
-                                    }
-                                });
-                            },
-                            on_pick_center: move |_| mode.set(ClickMode::BoxCenter),
-                            on_center_on_waypoints: center_on_waypoints,
+                            on_toggle_box: toggle_box,
                             on_save: save_trip,
                             on_close: close_editor,
                         }
@@ -512,23 +438,17 @@ pub fn TripData() -> Element {
 fn TripEditor(
     trip: Trip,
     mode: ClickMode,
-    box_side: String,
     on_name: EventHandler<String>,
     on_toggle_record: EventHandler<()>,
     on_remove_waypoint: EventHandler<usize>,
     on_clear_waypoints: EventHandler<()>,
-    on_side_input: EventHandler<FormEvent>,
-    on_add_box: EventHandler<()>,
-    on_remove_box: EventHandler<()>,
-    on_pick_center: EventHandler<()>,
-    on_center_on_waypoints: EventHandler<()>,
+    on_toggle_box: EventHandler<()>,
     on_save: EventHandler<()>,
     on_close: EventHandler<()>,
 ) -> Element {
     let recording = mode == ClickMode::Waypoints;
     let count = trip.waypoints.len();
     let can_save = count >= trips::MIN_WAYPOINTS;
-    let side_error = parse_side(&box_side).err();
     let box_error = trip
         .bounding_box
         .as_ref()
@@ -585,48 +505,21 @@ fn TripEditor(
             span { "Bounding box" }
         }
         div { class: "row",
-            label { class: "inline",
-                span { "Side (m)" }
-                input {
-                    r#type: "number",
-                    min: "1",
-                    step: "any",
-                    class: if side_error.is_some() { "invalid" },
-                    value: "{box_side}",
-                    oninput: move |e| on_side_input.call(e),
-                }
-            }
-            if trip.bounding_box.is_some() {
-                button { onclick: move |_| on_remove_box.call(()), "Remove box" }
-            } else {
-                button {
-                    disabled: side_error.is_some(),
-                    onclick: move |_| on_add_box.call(()),
-                    "Add box"
-                }
+            button {
+                class: if trip.bounding_box.is_some() { "active" },
+                aria_pressed: trip.bounding_box.is_some(),
+                disabled: !can_save,
+                title: "Square extending 1 km beyond the outermost waypoints",
+                onclick: move |_| on_toggle_box.call(()),
+                "Draw bounding box"
             }
         }
         if let Some(b) = trip.bounding_box {
             p { class: "muted",
-                "Centered on {coords::format_lat(b.center_lat)}, {coords::format_lon(b.center_lon)}"
-            }
-            div { class: "row",
-                button {
-                    class: if mode == ClickMode::BoxCenter { "active" },
-                    onclick: move |_| on_pick_center.call(()),
-                    "Pick center on map"
-                }
-                button {
-                    disabled: count == 0,
-                    onclick: move |_| on_center_on_waypoints.call(()),
-                    "Center on waypoints"
-                }
+                "{b.side_m / 1000.0:.2} km square, centered on {coords::format_lat(b.center_lat)}, {coords::format_lon(b.center_lon)}"
             }
         }
-        if mode == ClickMode::BoxCenter {
-            p { class: "hint", "Click the map to place the box center." }
-        }
-        if let Some(e) = side_error.clone().or(box_error) {
+        if let Some(e) = box_error {
             div { class: "error", "{e}" }
         }
 

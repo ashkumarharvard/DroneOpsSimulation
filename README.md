@@ -12,7 +12,7 @@ A Rust + [Dioxus](https://dioxuslabs.com) web app (compiled to WebAssembly) that
 The Trip data page has a dialog for planning trips:
 
 - **New trip**, then click the map to add numbered waypoints (toggle with **Record waypoints**). A trip needs at least 2 waypoints.
-- **Bounding box**: enter a side length in meters and **Add box** to draw a north-aligned square centered on the waypoints. Move it with **Pick center on map** or **Center on waypoints**.
+- **Draw bounding box** draws a north-aligned square around all the waypoints that extends 1 km beyond the outermost ones. It follows the waypoints as you edit them; click the button again to remove it.
 - **Save trip** creates or updates the trip, **Edit** loads it back into the editor and **Delete** removes it.
 - All trips live in one JSON file, `data/trips.json`, managed by the trips server in `server/`. It works like a small CRUD database: every save or delete rewrites the file. The browser keeps a copy to show if the server is down, and keeps the trip being edited across reloads.
 
