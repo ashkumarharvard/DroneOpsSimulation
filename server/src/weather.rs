@@ -347,7 +347,7 @@ impl Crop {
                 (y0, y1, x0, x1) = (y0.min(y), y1.max(y), x0.min(x), x1.max(x));
             }
         }
-        (y0 != usize::MAX && y1 > y0 && x1 > x0).then_some(Crop {
+        (y0 != usize::MAX && y1 > y0 && x1 > x0).then(|| Crop {
             y0,
             x0,
             ny: y1 - y0 + 1,
@@ -1067,6 +1067,31 @@ pub mod tests {
         write_store(&path, &w).unwrap();
         assert!(path.join("geopotential_height/zarr.json").is_file());
         assert_eq!(read_summary(&path).unwrap().cycle, iso(w.cycle));
+    }
+
+    #[test]
+    fn crop_outside_the_grid_is_none() {
+        let (lat, lon) = (
+            vec![40.0, 40.0, 41.0, 41.0],
+            vec![-100.0, -99.0, -100.0, -99.0],
+        );
+        let far = Bounds {
+            south: 10.0,
+            north: 11.0,
+            west: 0.0,
+            east: 1.0,
+        };
+        assert_eq!(Crop::find(&lat, &lon, 2, &far), None);
+        let all = Bounds {
+            south: 39.0,
+            north: 42.0,
+            west: -101.0,
+            east: -98.0,
+        };
+        assert_eq!(
+            Crop::find(&lat, &lon, 2, &all).map(|c| (c.ny, c.nx)),
+            Some((2, 2))
+        );
     }
 
     #[test]
