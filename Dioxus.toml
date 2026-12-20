@@ -3,3 +3,7 @@ name = "DroneOpsSimulation"
 
 [web.app]
 title = "DroneOps Simulation"
+
+# `dx serve` forwards trip API calls to the trips server (`cargo run -p droneops-server`).
+[[web.proxy]]
+backend = "http://127.0.0.1:8081/api/"

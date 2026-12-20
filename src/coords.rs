@@ -1,6 +1,6 @@
 //! Parsing and formatting of geographic coordinates.
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub struct LatLon {
     pub lat: f64,
     pub lon: f64,

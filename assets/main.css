@@ -27,25 +27,67 @@ body,
   backdrop-filter: blur(4px);
 }
 
-.toolbar {
-  top: 12px;
-  left: 12px;
-  padding: 10px;
+#cesium-container.crosshair canvas {
+  cursor: crosshair;
+}
+
+/* Keep Cesium's own widgets below the top bar. */
+.cesium-viewer-toolbar {
+  top: 66px !important;
+}
+
+.topbar {
+  top: 0;
+  left: 0;
+  right: 0;
+  min-height: 54px;
+  box-sizing: border-box;
+  padding: 8px 12px;
+  border-radius: 0;
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
   align-items: center;
-  max-width: calc(100% - 140px);
 }
 
-.toolbar form {
+.topbar .spacer {
+  flex: 1;
+}
+
+.topbar form {
   display: flex;
   gap: 8px;
 }
 
-.toolbar input,
-.toolbar select,
-.toolbar button {
+.nav {
+  display: flex;
+  gap: 4px;
+  margin-right: 8px;
+}
+
+.nav-link {
+  color: #c9d1db;
+  text-decoration: none;
+  font-size: 14px;
+  font-weight: 600;
+  padding: 7px 14px;
+  border-radius: 6px;
+}
+
+.nav-link:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.nav-link.active {
+  color: #fff;
+  background: #2f6feb;
+}
+
+.topbar input,
+.topbar select,
+.topbar button,
+.dialog input,
+.dialog button {
   font: inherit;
   font-size: 14px;
   border-radius: 6px;
@@ -55,18 +97,200 @@ body,
   padding: 6px 10px;
 }
 
-.toolbar input {
+.topbar input {
   width: 260px;
 }
 
-.toolbar input.invalid {
+.topbar input.invalid,
+.dialog input.invalid {
   border-color: #e5534b;
 }
 
-.toolbar button {
+.topbar button,
+.dialog button {
+  cursor: pointer;
+}
+
+.topbar form button,
+.dialog button.primary,
+.topbar button.active,
+.dialog button.active {
   background: #2f6feb;
   border-color: #2f6feb;
-  cursor: pointer;
+}
+
+.dialog button.record.active {
+  background: #c93c37;
+  border-color: #c93c37;
+}
+
+.dialog button.danger {
+  color: #ff8a80;
+}
+
+.dialog button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.dialog button.icon {
+  border: none;
+  background: transparent;
+  padding: 2px 8px;
+  font-size: 18px;
+  line-height: 1;
+  color: #9aa5b4;
+}
+
+.dialog {
+  background: rgba(20, 24, 31, 0.35);
+  backdrop-filter: none;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9);
+  top: 66px;
+  left: 12px;
+  width: 360px;
+  max-width: calc(100% - 24px);
+  max-height: calc(100% - 66px - 150px);
+  overflow-y: auto;
+  padding: 12px 14px;
+  font-size: 13px;
+  box-sizing: border-box;
+}
+
+.dialog-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.dialog h2 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.dialog .section {
+  border-top: 1px solid #343b47;
+  margin-top: 10px;
+  padding-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dialog .section-title {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-weight: 600;
+  margin-top: 4px;
+}
+
+.dialog .row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.dialog .row.actions {
+  margin-top: 4px;
+}
+
+.dialog .field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.dialog .inline {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.dialog .inline input {
+  width: 90px;
+}
+
+.dialog p {
+  margin: 0;
+}
+
+.muted {
+  color: #9aa5b4;
+  font-weight: normal;
+}
+
+.hint {
+  color: #ffd54f;
+}
+
+.trip-list,
+.waypoints {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.trip-list li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.trip-list li.selected {
+  outline: 1px solid #2f6feb;
+}
+
+.trip-list .trip-name {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.trip-list button {
+  padding: 3px 8px;
+  font-size: 12px;
+}
+
+.waypoints li {
+  display: grid;
+  grid-template-columns: 22px 1fr 1fr auto auto;
+  gap: 6px;
+  align-items: center;
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+}
+
+.wp-index {
+  background: #00bfff;
+  color: #000;
+  border-radius: 50%;
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  font-weight: 700;
+  font-size: 11px;
+}
+
+.notice {
+  margin-top: 10px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: rgba(47, 111, 235, 0.2);
+}
+
+.notice.error {
+  background: rgba(229, 83, 75, 0.2);
+  color: #ff8a80;
 }
 
 .error {

@@ -5,6 +5,50 @@ A Rust + [Dioxus](https://dioxuslabs.com) web app (compiled to WebAssembly) that
 - Enter `lat, lon` in the search box (e.g. `40.7484, -73.9857`, `40.7484 -73.9857` or `40.7484N 73.9857W`) and press **Go** to fly there.
 - Hover over the map to see latitude, longitude and elevation under the cursor. Over a building, the readout also shows the ground elevation and the height above ground.
 - Pick the 3D building source from the dropdown.
+- The top bar switches between the **Trip data** and **Drone** pages (Drone is empty for now).
+
+## Trip data
+
+The Trip data page has a dialog for planning trips:
+
+- **New trip**, then click the map to add numbered waypoints (toggle with **Record waypoints**). A trip needs at least 2 waypoints.
+- **Draw bounding box** draws a north-aligned square around all the waypoints that extends 1 km beyond the outermost ones. It follows the waypoints as you edit them; click the button again to remove it.
+- **Save trip** creates or updates the trip, **Edit** loads it back into the editor and **Delete** removes it.
+- All trips live in one JSON file, `data/trips.json`, managed by the trips server in `server/`. It works like a small CRUD database: every save or delete rewrites the file. The browser keeps a copy to show if the server is down, and keeps the trip being edited across reloads.
+
+Trips API (served by `server/`):
+
+| Method | Path | Action |
+| --- | --- | --- |
+| `GET` | `/api/trips` | The whole trips file |
+| `GET` | `/api/trips/{id}` | One trip |
+| `POST` | `/api/trips` | Create a trip (409 if the id exists) |
+| `PUT` | `/api/trips/{id}` | Replace a trip (404 if missing) |
+| `DELETE` | `/api/trips/{id}` | Delete a trip |
+
+Trips need a name and at least 2 waypoints (otherwise 422).
+
+Trip file format:
+
+```json
+{
+  "version": 1,
+  "trips": [
+    {
+      "id": "trip-1797747000000-3fa2c1",
+      "name": "Midtown survey",
+      "waypoints": [
+        { "lat": 40.747472, "lon": -73.984103, "elevation_m": 25.2 },
+        { "lat": 40.746828, "lon": -73.981571, "elevation_m": -18.0 }
+      ],
+      "bounding_box": { "center_lat": 40.74715, "center_lon": -73.982837, "side_m": 500.0 },
+      "updated_at": "2026-12-20T06:30:00.000Z"
+    }
+  ]
+}
+```
+
+`elevation_m` is the height of the clicked surface (terrain or 3D tiles), using the same datum as the hover readout. `bounding_box` is omitted when a trip has none.
 
 ## Data sources
 
@@ -24,14 +68,29 @@ Get a free Cesium ion token at <https://ion.cesium.com/tokens>. For Google Photo
 rustup target add wasm32-unknown-unknown
 cargo binstall dioxus-cli@0.7.10   # or: cargo install dioxus-cli@0.7.10
 
+cargo run -p droneops-server &                    # trips server on 127.0.0.1:8081
 CESIUM_ION_TOKEN=<your token> dx serve --platform web
 ```
 
-The token is read at build time; omit it to use the token-free sources. `dx bundle --platform web --release` produces a static build in `target/dx/`.
+The token is read at build time; omit it to use the token-free sources. `dx serve` forwards `/api/` requests to the trips server (see `Dioxus.toml`).
+
+To run as one process, bundle the app and let the trips server serve it:
+
+```sh
+CESIUM_ION_TOKEN=<your token> dx bundle --platform web --release
+DRONEOPS_STATIC_DIR=target/dx/drone-ops-simulation/release/web/public cargo run --release -p droneops-server
+```
+
+Server settings: `DRONEOPS_DATA_FILE` (default `data/trips.json`), `DRONEOPS_ADDR` (default `127.0.0.1:8081`), `DRONEOPS_STATIC_DIR` (optional).
 
 ## Layout
 
-- `src/main.rs`: Dioxus UI (search box, building source picker, hover readout).
+- `src/main.rs`: routes and the shared layout (top bar with navigation, search box, building source picker, hover readout).
+- `src/trip_page.rs`: the Trip data dialog.
+- `src/trips.rs`: trip model, JSON format and bounding-box geometry (unit tested).
+- `src/api.rs`: client for the trips API.
+- `src/storage.rs`: browser copy of the trips and of the unsaved draft.
+- `server/`: trips server (axum) that stores all trips in one JSON file; reuses `src/trips.rs`.
 - `src/coords.rs`: coordinate parsing and formatting (unit tested with `cargo test`).
 - `src/cesium.rs`: `wasm-bindgen` bindings to the Cesium bridge.
-- `js/cesium_bridge.js`: viewer setup, hover picking, fly-to and 3D tile loading. CesiumJS itself is loaded from a CDN in `index.html`.
+- `js/cesium_bridge.js`: viewer setup, hover and click picking, fly-to, 3D tile loading and trip overlays. CesiumJS itself is loaded from a CDN in `index.html`.
