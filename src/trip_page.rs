@@ -511,7 +511,7 @@ fn TripEditor(
             button {
                 class: if trip.bounding_box.is_some() { "active" },
                 aria_pressed: trip.bounding_box.is_some(),
-                disabled: !can_save,
+                disabled: trip.bounding_box.is_none() && !can_save,
                 title: "Square extending 1 km beyond the outermost waypoints",
                 onclick: move |_| on_toggle_box.call(()),
                 "Draw bounding box"
