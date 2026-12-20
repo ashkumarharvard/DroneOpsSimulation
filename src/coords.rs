@@ -18,8 +18,15 @@ enum Axis {
 /// optional N/S/E/W hemisphere letters (prefix or suffix), e.g. `40.7484, -73.9857`,
 /// `40.7484 -73.9857` or `73.9857W 40.7484N`.
 pub fn parse_lat_lon(input: &str) -> Result<LatLon, String> {
-    let normalized = input.replace([',', ';', '°'], " ");
-    let parts = join_hemisphere_letters(normalized.split_whitespace());
+    let normalized = input.replace('°', " ");
+    let parts: Vec<String> = if normalized.contains([',', ';']) {
+        normalized
+            .split([',', ';'])
+            .map(|part| part.split_whitespace().collect())
+            .collect()
+    } else {
+        join_hemisphere_letters(normalized.split_whitespace())
+    };
     if parts.len() != 2 {
         return Err("Enter latitude and longitude, e.g. 40.7484, -73.9857".into());
     }
@@ -45,8 +52,8 @@ pub fn parse_lat_lon(input: &str) -> Result<LatLon, String> {
     Ok(LatLon { lat, lon })
 }
 
-/// Attaches standalone hemisphere letters to their number, so `40.7 N 73.9 W` and `N 40.7 W 73.9`
-/// become `40.7N 73.9W` and `N40.7 W73.9`.
+/// For input without a comma, attaches standalone hemisphere letters to their number, so
+/// `40.7 N 73.9 W` and `N 40.7 W 73.9` become `40.7N 73.9W` and `N40.7 W73.9`.
 fn join_hemisphere_letters<'a>(tokens: impl Iterator<Item = &'a str>) -> Vec<String> {
     let is_letter = |t: &str| matches!(t.to_ascii_uppercase().as_str(), "N" | "S" | "E" | "W");
     let tokens: Vec<&str> = tokens.collect();
@@ -142,6 +149,8 @@ mod tests {
         assert_eq!(ok("40.748400° N, 73.985700° W"), expected);
         assert_eq!(ok("40.7484 N 73.9857 W"), expected);
         assert_eq!(ok("N 40.7484, W 73.9857"), expected);
+        assert_eq!(ok("40.7484, W 73.9857"), expected);
+        assert_eq!(ok("N 40.7484, 73.9857 W"), expected);
         assert_eq!(
             ok("33.8688S 151.2093E"),
             LatLon {
