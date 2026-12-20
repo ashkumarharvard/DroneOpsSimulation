@@ -13,9 +13,20 @@ The Trip data page has a dialog for planning trips:
 
 - **New trip**, then click the map to add numbered waypoints (toggle with **Record waypoints**). A trip needs at least 2 waypoints.
 - **Bounding box**: enter a side length in meters and **Add box** to draw a north-aligned square centered on the waypoints. Move it with **Pick center on map** or **Center on waypoints**.
-- **Save trip** writes all trips to a local JSON file (`trips.json` by default). In Chrome and Edge the file is picked once and later saves overwrite it; other browsers download a new copy. **Open file…** loads a trip file and **Save as…** writes to a new one.
-- **Edit** loads a saved trip back into the editor; **Delete** removes it (and rewrites the linked file).
-- Trips are also autosaved in the browser's localStorage, so a reload keeps them.
+- **Save trip** creates or updates the trip, **Edit** loads it back into the editor and **Delete** removes it.
+- All trips live in one JSON file, `data/trips.json`, managed by the trips server in `server/`. It works like a small CRUD database: every save or delete rewrites the file. The browser keeps a copy to show if the server is down, and keeps the trip being edited across reloads.
+
+Trips API (served by `server/`):
+
+| Method | Path | Action |
+| --- | --- | --- |
+| `GET` | `/api/trips` | The whole trips file |
+| `GET` | `/api/trips/{id}` | One trip |
+| `POST` | `/api/trips` | Create a trip (409 if the id exists) |
+| `PUT` | `/api/trips/{id}` | Replace a trip (404 if missing) |
+| `DELETE` | `/api/trips/{id}` | Delete a trip |
+
+Trips need a name and at least 2 waypoints (otherwise 422).
 
 Trip file format:
 
@@ -57,17 +68,29 @@ Get a free Cesium ion token at <https://ion.cesium.com/tokens>. For Google Photo
 rustup target add wasm32-unknown-unknown
 cargo binstall dioxus-cli@0.7.10   # or: cargo install dioxus-cli@0.7.10
 
+cargo run -p droneops-server &                    # trips server on 127.0.0.1:8081
 CESIUM_ION_TOKEN=<your token> dx serve --platform web
 ```
 
-The token is read at build time; omit it to use the token-free sources. `dx bundle --platform web --release` produces a static build in `target/dx/`.
+The token is read at build time; omit it to use the token-free sources. `dx serve` forwards `/api/` requests to the trips server (see `Dioxus.toml`).
+
+To run as one process, bundle the app and let the trips server serve it:
+
+```sh
+CESIUM_ION_TOKEN=<your token> dx bundle --platform web --release
+DRONEOPS_STATIC_DIR=target/dx/drone-ops-simulation/release/web/public cargo run --release -p droneops-server
+```
+
+Server settings: `DRONEOPS_DATA_FILE` (default `data/trips.json`), `DRONEOPS_ADDR` (default `127.0.0.1:8081`), `DRONEOPS_STATIC_DIR` (optional).
 
 ## Layout
 
 - `src/main.rs`: routes and the shared layout (top bar with navigation, search box, building source picker, hover readout).
 - `src/trip_page.rs`: the Trip data dialog.
 - `src/trips.rs`: trip model, JSON format and bounding-box geometry (unit tested).
-- `src/storage.rs`, `src/file_io.rs`, `js/file_io.js`: localStorage autosave and local file open/save.
+- `src/api.rs`: client for the trips API.
+- `src/storage.rs`: browser copy of the trips and of the unsaved draft.
+- `server/`: trips server (axum) that stores all trips in one JSON file; reuses `src/trips.rs`.
 - `src/coords.rs`: coordinate parsing and formatting (unit tested with `cargo test`).
 - `src/cesium.rs`: `wasm-bindgen` bindings to the Cesium bridge.
 - `js/cesium_bridge.js`: viewer setup, hover and click picking, fly-to, 3D tile loading and trip overlays. CesiumJS itself is loaded from a CDN in `index.html`.

@@ -1,13 +1,14 @@
 //! "Trip data" page: a dialog that records waypoints from map clicks, edits trips and their
-//! bounding boxes, and saves them to a local JSON file.
+//! bounding boxes, and saves them through the trips server to one JSON file.
 
 use crate::cesium::{self, TripOverlay};
 use crate::coords::{self, LatLon};
 use crate::trips::{self, BoundingBox, Trip, Waypoint};
-use crate::{file_io, storage, MapContext};
+use crate::{api, storage, MapContext};
 use dioxus::prelude::*;
 
-const DEFAULT_FILE_NAME: &str = "trips.json";
+/// Where the trips server keeps the trips (see `server/`).
+const DATA_FILE: &str = "data/trips.json";
 const DEFAULT_BOX_SIDE_M: &str = "500";
 
 /// Trip state kept by the shell so it survives page navigation.
@@ -16,19 +17,33 @@ pub struct TripStore {
     pub trips: Signal<Vec<Trip>>,
     /// The trip being created or edited, if any.
     pub draft: Signal<Option<Trip>>,
-    /// Name of the linked JSON file, once one has been opened or saved.
-    pub file_name: Signal<Option<String>>,
+    /// Set while the trips server cannot be read; the list then shows the browser's copy.
+    pub server_error: Signal<Option<String>>,
     pub dialog_open: Signal<bool>,
 }
 
 impl TripStore {
     pub fn provide() -> Self {
-        use_context_provider(|| TripStore {
+        let store = use_context_provider(|| TripStore {
             trips: Signal::new(storage::load_trips()),
             draft: Signal::new(storage::load_draft()),
-            file_name: Signal::new(None),
+            server_error: Signal::new(None),
             dialog_open: Signal::new(true),
-        })
+        });
+        use_hook(move || spawn(store.reload()));
+        use_effect(move || storage::save_trips(&store.trips.read()));
+        store
+    }
+
+    /// Fetches the trips from the server.
+    pub async fn reload(mut self) {
+        match api::list_trips().await {
+            Ok(list) => {
+                self.trips.set(list);
+                self.server_error.set(None);
+            }
+            Err(e) => self.server_error.set(Some(e)),
+        }
     }
 }
 
@@ -121,7 +136,7 @@ pub fn TripData() -> Element {
     let map = use_context::<MapContext>();
     let mut trips = store.trips;
     let mut draft = store.draft;
-    let mut file_name = store.file_name;
+    let server_error = store.server_error;
     let mut dialog_open = store.dialog_open;
     let mut click_handler = map.click_handler;
     let mut crosshair = map.crosshair;
@@ -190,36 +205,6 @@ pub fn TripData() -> Element {
         _ => true,
     };
 
-    let write_file = move |save_as: bool| async move {
-        let text = trips::to_json(&trips.peek());
-        let suggested = file_name
-            .peek()
-            .clone()
-            .unwrap_or_else(|| DEFAULT_FILE_NAME.into());
-        match file_io::save_text_file(&suggested, &text, save_as).await {
-            Ok(Some(name)) => {
-                notice.set(Notice::info(format!("Saved {name}")));
-                file_name.set(Some(name));
-            }
-            Ok(None) if storage::load_trips() == *trips.peek() => notice.set(Notice::info(
-                "File not saved; trips are kept in this browser",
-            )),
-            Ok(None) => notice.set(Notice::error(
-                "File not saved and browser autosave failed: changes will be lost on reload",
-            )),
-            Err(e) => notice.set(Notice::error(format!("Could not save file: {e}"))),
-        }
-    };
-
-    // Returns false (and shows why) if the trips could not be kept in the browser.
-    let mut persist = move || match storage::save_trips(&trips.peek()) {
-        Ok(()) => true,
-        Err(e) => {
-            notice.set(Notice::error(format!("Trips not autosaved: {e}")));
-            false
-        }
-    };
-
     let new_trip = move |_| {
         if !confirm_discard() {
             return;
@@ -261,17 +246,16 @@ pub fn TripData() -> Element {
         if !confirm(&format!("Delete trip \"{name}\"?")) {
             return;
         }
+        if let Err(e) = api::delete_trip(&id).await {
+            notice.set(Notice::error(format!("\"{name}\" not deleted: {e}")));
+            return;
+        }
         trips.with_mut(|list| list.retain(|t| t.id != id));
         if draft.peek().as_ref().is_some_and(|d| d.id == id) {
             draft.set(None);
             mode.set(ClickMode::Off);
         }
-        if persist() {
-            notice.set(Notice::info(format!("Deleted \"{name}\"")));
-        }
-        if file_name.peek().is_some() {
-            write_file(false).await;
-        }
+        notice.set(Notice::info(format!("Deleted \"{name}\"")));
     };
 
     let save_trip = move |_| async move {
@@ -284,14 +268,26 @@ pub fn TripData() -> Element {
             return;
         }
         trip.updated_at = now_iso();
+        let exists = trips.peek().iter().any(|t| t.id == trip.id);
+        let result = if exists {
+            api::update_trip(&trip).await
+        } else {
+            api::create_trip(&trip).await
+        };
+        if let Err(e) = result {
+            notice.set(Notice::error(format!("Not saved: {e}")));
+            return;
+        }
         trips.with_mut(|list| match list.iter_mut().find(|t| t.id == trip.id) {
             Some(existing) => *existing = trip.clone(),
             None => list.push(trip.clone()),
         });
+        notice.set(Notice::info(format!(
+            "Saved \"{}\" to {DATA_FILE}",
+            trip.name
+        )));
         draft.set(Some(trip));
         mode.set(ClickMode::Off);
-        persist();
-        write_file(false).await;
     };
 
     let close_editor = move |_| {
@@ -299,40 +295,6 @@ pub fn TripData() -> Element {
             draft.set(None);
             mode.set(ClickMode::Off);
             notice.set(None);
-        }
-    };
-
-    let open_file = move |_| async move {
-        match file_io::open_text_file().await {
-            Ok(Some(file)) => match trips::from_json(&file.text) {
-                Ok(loaded) => {
-                    let replace = trips.peek().is_empty()
-                        || confirm(&format!(
-                            "Replace the {} trips in the app with the {} trips in {}?",
-                            trips.peek().len(),
-                            loaded.len(),
-                            file.name
-                        ));
-                    if !replace || !confirm_discard() {
-                        return;
-                    }
-                    file_io::use_opened_file();
-                    let count = loaded.len();
-                    trips.set(loaded);
-                    draft.set(None);
-                    mode.set(ClickMode::Off);
-                    if persist() {
-                        notice.set(Notice::info(format!(
-                            "Loaded {count} trips from {}",
-                            file.name
-                        )));
-                    }
-                    file_name.set(Some(file.name));
-                }
-                Err(e) => notice.set(Notice::error(format!("{}: {e}", file.name))),
-            },
-            Ok(None) => {}
-            Err(e) => notice.set(Notice::error(format!("Could not open file: {e}"))),
         }
     };
 
@@ -396,7 +358,6 @@ pub fn TripData() -> Element {
     let saved = trips();
     let current = draft();
     let editing_id = current.as_ref().map(|t| t.id.clone());
-    let file_label = file_name().unwrap_or_else(|| "No file linked".into());
 
     rsx! {
         section { class: "panel dialog", role: "dialog", aria_label: "Trip data",
@@ -417,11 +378,13 @@ pub fn TripData() -> Element {
             div { class: "section",
                 div { class: "section-title",
                     span { "Saved trips" }
-                    span { class: "muted", title: "Linked JSON file", "{file_label}" }
+                    span { class: "muted", title: "Trips file on the server", "{DATA_FILE}" }
                 }
-                div { class: "row",
-                    button { onclick: open_file, "Open file…" }
-                    button { onclick: move |_| write_file(true), "Save as…" }
+                if let Some(e) = server_error() {
+                    div { class: "notice error",
+                        "{e}. Showing this browser's copy. "
+                        button { onclick: move |_| store.reload(), "Retry" }
+                    }
                 }
                 if saved.is_empty() {
                     p { class: "muted", "No saved trips yet." }

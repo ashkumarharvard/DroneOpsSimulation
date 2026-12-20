@@ -1,0 +1,295 @@
+//! Trip database server: create, read, update and delete trips stored in one JSON file.
+//!
+//! Optionally also serves the built web app (`DRONEOPS_STATIC_DIR`), so the whole app runs from one process.
+
+#[allow(dead_code)]
+#[path = "../../src/coords.rs"]
+mod coords;
+#[allow(dead_code)]
+#[path = "../../src/trips.rs"]
+mod trips;
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::routing::get;
+use axum::{Json, Router};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::sync::Mutex;
+use tower_http::services::{ServeDir, ServeFile};
+use trips::{Trip, TripFile, FILE_FORMAT_VERSION};
+
+const DEFAULT_DATA_FILE: &str = "data/trips.json";
+const DEFAULT_ADDR: &str = "127.0.0.1:8081";
+
+type ApiError = (StatusCode, String);
+type ApiResult<T> = Result<T, ApiError>;
+
+fn internal(e: impl std::fmt::Display) -> ApiError {
+    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+
+fn not_found(id: &str) -> ApiError {
+    (StatusCode::NOT_FOUND, format!("No trip with id \"{id}\""))
+}
+
+/// The trips file. Requests are serialized so each one sees the previous one's writes.
+struct Store {
+    path: PathBuf,
+    lock: Mutex<()>,
+}
+
+impl Store {
+    async fn load(&self) -> ApiResult<Vec<Trip>> {
+        match tokio::fs::read_to_string(&self.path).await {
+            Ok(text) => trips::from_json(&text).map_err(internal),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(internal(format!("{}: {e}", self.path.display()))),
+        }
+    }
+
+    /// Writes to a temporary file and renames it, so a crash never leaves a half-written file.
+    async fn save(&self, trips: &[Trip]) -> ApiResult<()> {
+        if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            tokio::fs::create_dir_all(dir).await.map_err(internal)?;
+        }
+        let tmp = self.path.with_extension("json.tmp");
+        tokio::fs::write(&tmp, trips::to_json(trips))
+            .await
+            .map_err(internal)?;
+        tokio::fs::rename(&tmp, &self.path).await.map_err(internal)
+    }
+}
+
+fn validate(trip: &Trip) -> ApiResult<()> {
+    trip.validate()
+        .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e))
+}
+
+async fn list_trips(State(store): State<Arc<Store>>) -> ApiResult<Json<TripFile>> {
+    let _guard = store.lock.lock().await;
+    Ok(Json(TripFile {
+        version: FILE_FORMAT_VERSION,
+        trips: store.load().await?,
+    }))
+}
+
+async fn get_trip(
+    State(store): State<Arc<Store>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Trip>> {
+    let _guard = store.lock.lock().await;
+    store
+        .load()
+        .await?
+        .into_iter()
+        .find(|t| t.id == id)
+        .map(Json)
+        .ok_or_else(|| not_found(&id))
+}
+
+async fn create_trip(
+    State(store): State<Arc<Store>>,
+    Json(trip): Json<Trip>,
+) -> ApiResult<(StatusCode, Json<Trip>)> {
+    validate(&trip)?;
+    let _guard = store.lock.lock().await;
+    let mut all = store.load().await?;
+    if all.iter().any(|t| t.id == trip.id) {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("A trip with id \"{}\" already exists", trip.id),
+        ));
+    }
+    all.push(trip.clone());
+    store.save(&all).await?;
+    Ok((StatusCode::CREATED, Json(trip)))
+}
+
+async fn update_trip(
+    State(store): State<Arc<Store>>,
+    Path(id): Path<String>,
+    Json(trip): Json<Trip>,
+) -> ApiResult<Json<Trip>> {
+    if trip.id != id {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Trip id does not match the URL".into(),
+        ));
+    }
+    validate(&trip)?;
+    let _guard = store.lock.lock().await;
+    let mut all = store.load().await?;
+    let existing = all
+        .iter_mut()
+        .find(|t| t.id == id)
+        .ok_or_else(|| not_found(&id))?;
+    *existing = trip.clone();
+    store.save(&all).await?;
+    Ok(Json(trip))
+}
+
+async fn delete_trip(
+    State(store): State<Arc<Store>>,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    let _guard = store.lock.lock().await;
+    let mut all = store.load().await?;
+    let before = all.len();
+    all.retain(|t| t.id != id);
+    if all.len() == before {
+        return Err(not_found(&id));
+    }
+    store.save(&all).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn app(data_file: PathBuf, static_dir: Option<PathBuf>) -> Router {
+    let store = Arc::new(Store {
+        path: data_file,
+        lock: Mutex::new(()),
+    });
+    let api = Router::new()
+        .route("/api/trips", get(list_trips).post(create_trip))
+        .route(
+            "/api/trips/{id}",
+            get(get_trip).put(update_trip).delete(delete_trip),
+        )
+        .with_state(store);
+    match static_dir {
+        Some(dir) => {
+            let index = ServeFile::new(dir.join("index.html"));
+            api.fallback_service(ServeDir::new(dir).fallback(index))
+        }
+        None => api,
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let data_file = PathBuf::from(
+        std::env::var("DRONEOPS_DATA_FILE").unwrap_or_else(|_| DEFAULT_DATA_FILE.into()),
+    );
+    let static_dir = std::env::var_os("DRONEOPS_STATIC_DIR").map(PathBuf::from);
+    let addr = std::env::var("DRONEOPS_ADDR").unwrap_or_else(|_| DEFAULT_ADDR.into());
+
+    let listener = tokio::net::TcpListener::bind(&addr)
+        .await
+        .unwrap_or_else(|e| panic!("Could not listen on {addr}: {e}"));
+    println!(
+        "Trips in {}; listening on http://{addr}",
+        data_file.display()
+    );
+    axum::serve(listener, app(data_file, static_dir))
+        .await
+        .expect("server error");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    use trips::Waypoint;
+
+    fn trip(id: &str, points: usize) -> Trip {
+        let mut t = Trip::new(id.into(), format!("Trip {id}"));
+        t.waypoints = (0..points)
+            .map(|i| Waypoint {
+                lat: 40.0 + i as f64 * 0.01,
+                lon: -74.0,
+                elevation_m: 10.0,
+            })
+            .collect();
+        t
+    }
+
+    async fn send(
+        app: &Router,
+        method: &str,
+        uri: &str,
+        body: Option<&Trip>,
+    ) -> (StatusCode, String) {
+        let body = body.map_or_else(Body::empty, |t| Body::from(serde_json::to_vec(t).unwrap()));
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(body)
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn crud_round_trip_persists_to_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("nested/trips.json");
+        let app = app(file.clone(), None);
+
+        let (status, body) = send(&app, "GET", "/api/trips", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(trips::from_json(&body).unwrap(), vec![]);
+
+        let a = trip("a", 2);
+        let b = trip("b", 3);
+        assert_eq!(
+            send(&app, "POST", "/api/trips", Some(&a)).await.0,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            send(&app, "POST", "/api/trips", Some(&b)).await.0,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            send(&app, "POST", "/api/trips", Some(&a)).await.0,
+            StatusCode::CONFLICT
+        );
+
+        let mut a2 = a.clone();
+        a2.name = "Renamed".into();
+        assert_eq!(
+            send(&app, "PUT", "/api/trips/a", Some(&a2)).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            send(&app, "PUT", "/api/trips/b", Some(&a2)).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            send(&app, "PUT", "/api/trips/zzz", Some(&trip("zzz", 2)))
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+
+        let (status, body) = send(&app, "GET", "/api/trips/a", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(serde_json::from_str::<Trip>(&body).unwrap(), a2);
+
+        assert_eq!(
+            send(&app, "DELETE", "/api/trips/b", None).await.0,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            send(&app, "DELETE", "/api/trips/b", None).await.0,
+            StatusCode::NOT_FOUND
+        );
+
+        let on_disk = trips::from_json(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(on_disk, vec![a2]);
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path().join("trips.json"), None);
+        let (status, _) = send(&app, "POST", "/api/trips", Some(&trip("one", 1))).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(!dir.path().join("trips.json").exists());
+    }
+}
