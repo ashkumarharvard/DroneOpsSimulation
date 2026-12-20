@@ -5,7 +5,9 @@ A Rust + [Dioxus](https://dioxuslabs.com) web app (compiled to WebAssembly) that
 - Enter `lat, lon` in the search box (e.g. `40.7484, -73.9857`, `40.7484 -73.9857` or `40.7484N 73.9857W`) and press **Go** to fly there.
 - Hover over the map to see latitude, longitude and elevation under the cursor. Over a building, the readout also shows the ground elevation and the height above ground.
 - Pick the 3D building source from the dropdown.
-- The top bar switches between the **Trip data** and **Drone** pages (Drone is empty for now).
+- The top bar switches between the **Trip data** and **Drone** pages.
+
+See [docs/ALGORITHMS.md](docs/ALGORITHMS.md) for every algorithm the simulation uses, with flow and sequence diagrams.
 
 ## Trip data
 
