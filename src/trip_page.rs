@@ -128,7 +128,14 @@ pub fn TripData() -> Element {
     let mut status = map.status;
 
     let mut mode = use_signal(|| ClickMode::Off);
-    let mut box_side = use_signal(|| DEFAULT_BOX_SIDE_M.to_string());
+    let mut box_side = use_signal(|| {
+        draft
+            .peek()
+            .as_ref()
+            .and_then(|t| t.bounding_box)
+            .map(|b| b.side_m.to_string())
+            .unwrap_or_else(|| DEFAULT_BOX_SIDE_M.into())
+    });
     let mut notice = use_signal(|| None::<Notice>);
     let mut fly_after_draw = use_signal(|| false);
 
