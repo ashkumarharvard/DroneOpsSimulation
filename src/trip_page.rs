@@ -142,10 +142,13 @@ fn box_for(waypoints: &[Waypoint]) -> Option<BoundingBox> {
     trips::enclosing_square(waypoints, trips::BOX_MARGIN_M)
 }
 
-/// Keeps a drawn bounding box fitted to the waypoints after they change.
+/// Keeps a drawn bounding box fitted to the waypoints after they change (left as is while there
+/// are none, so it comes back when waypoints are added again).
 fn refit_box(trip: &mut Trip) {
     if trip.bounding_box.is_some() {
-        trip.bounding_box = box_for(&trip.waypoints);
+        if let Some(b) = trips::enclosing_square(&trip.waypoints, trips::BOX_MARGIN_M) {
+            trip.bounding_box = Some(b);
+        }
     }
 }
 
