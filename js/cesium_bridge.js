@@ -3,6 +3,9 @@
 const ARCGIS_ELEVATION_URL =
   "https://elevation3d.arcgis.com/arcgis/rest/services/WorldElevation3D/Terrain3D/ImageServer";
 
+// Initial and "home" view: the continental United States.
+const HOME_RECTANGLE = [-125.0, 24.0, -66.5, 49.5];
+
 const MIN_SURFACE_HEIGHT_M = -500;
 const MAX_SURFACE_HEIGHT_M = 9000;
 
@@ -47,6 +50,9 @@ export async function initViewer(containerId, ionToken, onHover, onStatus, onCli
       );
 
   terrain.errorEvent.addEventListener((e) => onStatus(`Terrain error: ${e}`));
+
+  C.Camera.DEFAULT_VIEW_RECTANGLE = C.Rectangle.fromDegrees(...HOME_RECTANGLE);
+  C.Camera.DEFAULT_VIEW_FACTOR = 0;
 
   viewer = new C.Viewer(containerId, {
     terrain,
@@ -105,6 +111,16 @@ export async function initViewer(containerId, ionToken, onHover, onStatus, onCli
   return hasIon;
 }
 
+function isOverTiles(C, windowPos) {
+  const scene = viewer.scene;
+  const isTile = (p) => p && (p instanceof C.Cesium3DTileFeature || p.primitive === buildingTileset);
+  const top = scene.pick(windowPos);
+  if (isTile(top)) return true;
+  // Markers, routes and bounding boxes are drawn over the tiles; look beneath them.
+  if (top && top.id instanceof C.Entity) return scene.drillPick(windowPos, 8).some(isTile);
+  return false;
+}
+
 function samplePosition(C, windowPos) {
   const scene = viewer.scene;
   let groundCarto = null;
@@ -117,9 +133,7 @@ function samplePosition(C, windowPos) {
   // Use the depth buffer only when the cursor is over 3D tiles; it is imprecise for distant terrain.
   let surfaceCarto = null;
   if (buildingTileset && scene.pickPositionSupported) {
-    const picked = scene.pick(windowPos);
-    const onTiles = picked && (picked instanceof C.Cesium3DTileFeature || picked.primitive === buildingTileset);
-    const surface = onTiles && scene.pickPosition(windowPos);
+    const surface = isOverTiles(C, windowPos) && scene.pickPosition(windowPos);
     if (surface) {
       const c = C.Cartographic.fromCartesian(surface);
       // The depth buffer is unreliable while tiles stream in; reject points far outside Earth's surface range.

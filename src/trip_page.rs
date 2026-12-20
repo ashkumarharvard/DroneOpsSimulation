@@ -25,7 +25,7 @@ impl TripStore {
     pub fn provide() -> Self {
         use_context_provider(|| TripStore {
             trips: Signal::new(storage::load_trips()),
-            draft: Signal::new(None),
+            draft: Signal::new(storage::load_draft()),
             file_name: Signal::new(None),
             dialog_open: Signal::new(true),
         })
@@ -166,6 +166,7 @@ pub fn TripData() -> Element {
 
     use_effect(move || click_handler.set(Some(on_map_click)));
     use_effect(move || crosshair.set(dialog_open() && mode() != ClickMode::Off));
+    use_effect(move || storage::save_draft(draft.read().as_ref()));
     use_effect(move || {
         let overlay = draft.read().as_ref().map(overlay_for).unwrap_or_default();
         if let Err(e) = cesium::set_trip_overlay(&overlay) {
