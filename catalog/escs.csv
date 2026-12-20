@@ -1,0 +1,9 @@
+# Off-the-shelf electronic speed controllers, one per motor. Edit this file directly; the web app only reads it.
+# Prices (USD, approximate) and masses are per ESC; every design uses four.
+id,name,max_current_a,min_cells,max_cells,efficiency,mass_g,price_usd
+racerstar-rs20a,Racerstar RS20A BLHeli_S,20,2,4,0.93,7,6
+blheli32-35a,Generic BLHeli_32 35A,35,2,6,0.94,9,14
+hobbywing-xrotor-20a,Hobbywing XRotor 20A,20,2,4,0.95,10,15
+tmotor-air-20a,T-Motor AIR 20A,20,2,6,0.95,11,25
+hobbywing-xrotor-40a,Hobbywing XRotor 40A,40,3,6,0.95,26,30
+tmotor-air-40a,T-Motor AIR 40A,40,2,6,0.96,27,45

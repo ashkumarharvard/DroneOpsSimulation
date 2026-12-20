@@ -1,5 +1,6 @@
 //! Trip database server: create, read, update and delete trips stored in one JSON file, download
-//! each trip's RRFS weather into a Zarr store and plan energy-optimal flight paths.
+//! each trip's RRFS weather into a Zarr store, plan energy-optimal flight paths and design the
+//! cheapest drone, from the parts catalog, that flies them.
 //!
 //! Optionally also serves the built web app (`DRONEOPS_STATIC_DIR`), so the whole app runs from one process.
 
@@ -7,12 +8,17 @@
 #[path = "../../src/coords.rs"]
 mod coords;
 #[allow(dead_code)]
+#[path = "../../src/drone.rs"]
+mod drone;
+#[allow(dead_code)]
 #[path = "../../src/planning.rs"]
 mod planning;
 #[allow(dead_code)]
 #[path = "../../src/trips.rs"]
 mod trips;
 
+mod design;
+mod design_routes;
 mod planner;
 mod terrain;
 mod weather;
@@ -36,6 +42,9 @@ const DEFAULT_DATA_FILE: &str = "data/trips.json";
 const DEFAULT_ADDR: &str = "127.0.0.1:8081";
 /// Weather stores live in this directory next to the trips file.
 const WEATHER_DIR: &str = "weather";
+/// Planned missions and drone designs live in this directory next to the trips file.
+const DESIGN_DIR: &str = "designs";
+const DEFAULT_CATALOG_DIR: &str = "catalog";
 
 type ApiError = (StatusCode, String);
 type ApiResult<T> = Result<T, ApiError>;
@@ -54,19 +63,24 @@ struct Store {
     path: PathBuf,
     lock: Mutex<()>,
     weather_dir: PathBuf,
+    design_dir: PathBuf,
+    /// The parts catalog's CSV files, read but never written.
+    catalog_dir: PathBuf,
     client: reqwest::Client,
     /// Trips whose weather is being downloaded.
     downloading: Mutex<HashSet<String>>,
 }
 
 impl Store {
-    fn new(path: PathBuf) -> Self {
+    fn new(path: PathBuf, catalog_dir: PathBuf) -> Self {
         let dir = match path.parent() {
             Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
             _ => PathBuf::from("."),
         };
         Store {
             weather_dir: dir.join(WEATHER_DIR),
+            design_dir: dir.join(DESIGN_DIR),
+            catalog_dir,
             path,
             lock: Mutex::new(()),
             client: reqwest::Client::new(),
@@ -74,8 +88,8 @@ impl Store {
         }
     }
 
-    /// The trip's Zarr weather store.
-    fn weather_path(&self, id: &str) -> ApiResult<PathBuf> {
+    /// Checks that a trip id is safe to use as a file name.
+    fn safe_id(id: &str) -> ApiResult<()> {
         let safe = !id.is_empty()
             && id
                 .chars()
@@ -86,16 +100,29 @@ impl Store {
                 "Weather is only kept for trip ids made of letters, digits, '-' and '_'".into(),
             ));
         }
+        Ok(())
+    }
+
+    /// The trip's Zarr weather store.
+    fn weather_path(&self, id: &str) -> ApiResult<PathBuf> {
+        Self::safe_id(id)?;
         Ok(self.weather_dir.join(format!("{id}.zarr")))
     }
 
+    /// The trip's planned mission and drone design.
+    fn design_path(&self, id: &str) -> ApiResult<PathBuf> {
+        Self::safe_id(id)?;
+        Ok(self.design_dir.join(id))
+    }
+
+    /// Removes the trip's weather and everything derived from it.
     async fn remove_weather(self: &Arc<Self>, id: String) -> ApiResult<()> {
-        let Ok(path) = self.weather_path(&id) else {
+        let (Ok(weather), Ok(design)) = (self.weather_path(&id), self.design_path(&id)) else {
             return Ok(());
         };
-        tokio::task::spawn_blocking(move || match std::fs::remove_dir_all(&path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(internal(e)),
-            _ => Ok(()),
+        tokio::task::spawn_blocking(move || {
+            design_routes::remove_dir(&weather)?;
+            design_routes::remove_dir(&design)
         })
         .await
         .map_err(internal)?
@@ -301,6 +328,7 @@ async fn download_weather(
     Path(id): Path<String>,
 ) -> ApiResult<Json<WeatherSummary>> {
     let path = store.weather_path(&id)?;
+    let design = store.design_path(&id)?;
     let trip = store.trip(id.clone()).await?;
     if trip.bounding_box.is_none() {
         return Err((
@@ -324,21 +352,33 @@ async fn download_weather(
                     "The trip changed during the download. Get weather again.".into(),
                 ));
             }
+            // Paths and designs made with the old forecast no longer apply.
+            design_routes::remove_dir(&design)?;
             weather::write_store(&path, &data).map_err(internal)
         })
         .await
         .map(Json)
 }
 
-/// Plans an energy-optimal path for every leg of the trip with its stored weather.
+/// The model run and valid times of a stored forecast.
+fn forecast_of(path: &std::path::Path) -> Option<(String, Vec<String>)> {
+    weather::read_summary(path)
+        .ok()
+        .map(|s| (s.cycle, s.valid_times))
+}
+
+/// Plans an energy-optimal path for every leg of the trip with its stored weather, and keeps the
+/// mission it flies for drone design.
 async fn plan_path(
     State(store): State<Arc<Store>>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<FlightPlan>> {
     let path = store.weather_path(&id)?;
+    let weather = path.clone();
+    let design = store.design_path(&id)?;
     // Read under the trips lock, which weather downloads also write under, so the store is never
     // read while it is being replaced.
-    let (trip, data) = store
+    let (trip, data, forecast) = store
         .run(false, move |all| {
             let trip = all
                 .iter()
@@ -346,16 +386,35 @@ async fn plan_path(
                 .cloned()
                 .ok_or_else(|| not_found(&id))?;
             let data = weather::read_store(&path).map_err(|e| (StatusCode::CONFLICT, e))?;
-            Ok((trip, data))
+            Ok((trip, data, forecast_of(&path)))
         })
         .await?;
-    tokio::task::spawn_blocking(move || {
-        planner::plan_trip(&trip, &data, chrono::Utc::now().timestamp()).map(|p| p.plan)
+    let planned_box = trip.bounding_box;
+    let trip_id = trip.id.clone();
+    let mission = tokio::task::spawn_blocking(move || {
+        planner::plan_trip(&trip, &data, chrono::Utc::now().timestamp())
     })
     .await
     .map_err(internal)?
-    .map(Json)
-    .map_err(|e| (StatusCode::CONFLICT, e))
+    .map_err(|e| (StatusCode::CONFLICT, e))?;
+    let plan = mission.plan.clone();
+    // Saved under the trips lock, and only if the trip and its forecast are unchanged.
+    store
+        .run(false, move |all| {
+            let same_trip = all
+                .iter()
+                .any(|t| t.id == trip_id && t.bounding_box == planned_box);
+            let same_weather = forecast.is_some() && forecast_of(&weather) == forecast;
+            if !(same_trip && same_weather) {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "The trip or its weather changed during planning. Plan again.".into(),
+                ));
+            }
+            design_routes::save_mission(&design, &mission)
+        })
+        .await?;
+    Ok(Json(plan))
 }
 
 /// Refuses requests that the browser marks as coming from another origin, so other web pages
@@ -375,8 +434,8 @@ async fn same_origin_only(request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
-fn app(data_file: PathBuf, static_dir: Option<PathBuf>) -> Router {
-    let store = Arc::new(Store::new(data_file));
+fn app(data_file: PathBuf, catalog_dir: PathBuf, static_dir: Option<PathBuf>) -> Router {
+    let store = Arc::new(Store::new(data_file, catalog_dir));
     let api = Router::new()
         .route("/api/trips", get(list_trips).post(create_trip))
         .route(
@@ -388,6 +447,19 @@ fn app(data_file: PathBuf, static_dir: Option<PathBuf>) -> Router {
             get(get_weather).post(download_weather),
         )
         .route("/api/trips/{id}/plan", post(plan_path))
+        .route("/api/catalog", get(design_routes::get_catalog))
+        .route(
+            "/api/trips/{id}/design",
+            get(design_routes::get_design).post(design_routes::run_design),
+        )
+        .route(
+            "/api/trips/{id}/design/configurations.csv",
+            get(design_routes::get_configurations),
+        )
+        .route(
+            "/api/trips/{id}/design/rotor_speeds.csv",
+            get(design_routes::get_rotor_speeds),
+        )
         .with_state(store)
         .layer(middleware::from_fn(same_origin_only));
     match static_dir {
@@ -404,6 +476,9 @@ async fn main() {
     let data_file = PathBuf::from(
         std::env::var("DRONEOPS_DATA_FILE").unwrap_or_else(|_| DEFAULT_DATA_FILE.into()),
     );
+    let catalog_dir = PathBuf::from(
+        std::env::var("DRONEOPS_CATALOG_DIR").unwrap_or_else(|_| DEFAULT_CATALOG_DIR.into()),
+    );
     let static_dir = std::env::var_os("DRONEOPS_STATIC_DIR").map(PathBuf::from);
     let addr = std::env::var("DRONEOPS_ADDR").unwrap_or_else(|_| DEFAULT_ADDR.into());
 
@@ -414,7 +489,7 @@ async fn main() {
         "Trips in {}; listening on http://{addr}",
         data_file.display()
     );
-    axum::serve(listener, app(data_file, static_dir))
+    axum::serve(listener, app(data_file, catalog_dir, static_dir))
         .await
         .expect("server error");
 }
@@ -427,6 +502,10 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
     use trips::Waypoint;
+
+    fn catalog() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../catalog")
+    }
 
     fn trip(id: &str, points: usize) -> Trip {
         let mut t = Trip::new(id.into(), format!("Trip {id}"));
@@ -463,7 +542,7 @@ mod tests {
     async fn crud_round_trip_persists_to_file() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("nested/trips.json");
-        let app = app(file.clone(), None);
+        let app = app(file.clone(), catalog(), None);
 
         let (status, body) = send(&app, "GET", "/api/trips", None).await;
         assert_eq!(status, StatusCode::OK);
@@ -521,7 +600,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_cross_origin_requests() {
         let dir = tempfile::tempdir().unwrap();
-        let app = app(dir.path().join("trips.json"), None);
+        let app = app(dir.path().join("trips.json"), catalog(), None);
         for (site, expected) in [
             ("cross-site", StatusCode::FORBIDDEN),
             ("same-site", StatusCode::FORBIDDEN),
@@ -543,7 +622,7 @@ mod tests {
     #[tokio::test]
     async fn weather_is_planned_with_and_removed_with_its_trip() {
         let dir = tempfile::tempdir().unwrap();
-        let app = app(dir.path().join("trips.json"), None);
+        let app = app(dir.path().join("trips.json"), catalog(), None);
         let mut t = trip("trip-1", 2);
         t.waypoints[0].lat = 39.69;
         t.waypoints[0].lon = -105.21;
@@ -585,15 +664,49 @@ mod tests {
             1
         );
 
-        // Renaming keeps the weather; changing the box removes it.
+        // The planned mission is kept for drone design.
+        let design = dir.path().join("designs/trip-1");
+        assert!(design.join("mission.json").is_file());
+        let (status, body) = send(&app, "POST", "/api/trips/trip-1/design", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let summary: drone::DesignSummary = serde_json::from_str(&body).unwrap();
+        assert!(summary.best.is_some(), "{:?}", summary.failures);
+        let (status, body) = send(&app, "GET", "/api/trips/trip-1/design", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            serde_json::from_str::<drone::DesignSummary>(&body).unwrap(),
+            summary
+        );
+        let (status, csv) = send(
+            &app,
+            "GET",
+            "/api/trips/trip-1/design/rotor_speeds.csv",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(csv.lines().next().unwrap().contains("rotor4_rpm"));
+        let (status, csv) = send(
+            &app,
+            "GET",
+            "/api/trips/trip-1/design/configurations.csv",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(csv.lines().count(), summary.configurations + 1);
+
+        // Renaming keeps the weather and design; changing the box removes them.
         let mut renamed = t.clone();
         renamed.name = "Renamed".into();
         send(&app, "PUT", "/api/trips/trip-1", Some(&renamed)).await;
-        assert!(store.is_dir());
+        assert!(store.is_dir() && design.is_dir());
         let mut reboxed = renamed.clone();
         reboxed.bounding_box = None;
         send(&app, "PUT", "/api/trips/trip-1", Some(&reboxed)).await;
-        assert!(!store.exists());
+        assert!(!store.exists() && !design.exists());
+        let (status, body) = send(&app, "POST", "/api/trips/trip-1/design", None).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
 
         weather::write_store(&store, &weather::tests::sample(bbox)).unwrap();
         assert_eq!(
@@ -604,9 +717,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn serves_the_catalog_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path().join("trips.json"), catalog(), None);
+        let (status, body) = send(&app, "GET", "/api/catalog", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!serde_json::from_str::<drone::Catalog>(&body)
+            .unwrap()
+            .motors
+            .is_empty());
+        let (status, _) = send(&app, "PUT", "/api/catalog", None).await;
+        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    #[tokio::test]
     async fn weather_needs_a_safe_id_and_a_bounding_box() {
         let dir = tempfile::tempdir().unwrap();
-        let app = app(dir.path().join("trips.json"), None);
+        let app = app(dir.path().join("trips.json"), catalog(), None);
         assert_eq!(
             send(&app, "GET", "/api/trips/..%2Fx/weather", None).await.0,
             StatusCode::BAD_REQUEST
@@ -621,7 +748,7 @@ mod tests {
     #[tokio::test]
     async fn rejects_invalid_trips() {
         let dir = tempfile::tempdir().unwrap();
-        let app = app(dir.path().join("trips.json"), None);
+        let app = app(dir.path().join("trips.json"), catalog(), None);
         let (status, _) = send(&app, "POST", "/api/trips", Some(&trip("one", 1))).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         assert!(!dir.path().join("trips.json").exists());

@@ -1,0 +1,11 @@
+# Off-the-shelf quadcopter frames (X layout). Edit this file directly; the web app only reads it.
+# arm_length_mm: frame center to motor (half the motor-to-motor wheelbase).
+# drag_area_m2: drag coefficient times area of the whole aircraft. Prices are USD, approximate.
+id,name,material,arm_length_mm,max_prop_in,drag_area_m2,mass_g,price_usd
+f450,F450,glass-fiber nylon arms,225,10,0.030,282,20
+s500,S500,glass fiber with carbon arms,250,11,0.032,405,35
+x500v2,Holybro X500 V2,carbon fiber tube,250,13,0.030,380,140
+zd550,ZD550,carbon fiber,275,13,0.034,450,60
+al600,600 mm aluminum quad,aluminum,300,15,0.042,720,45
+tarot650,Tarot 650 Sport,carbon fiber tube,325,16,0.040,550,130
+cf800,800 mm carbon quad,carbon fiber tube,400,20,0.055,950,180

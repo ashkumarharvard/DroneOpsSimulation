@@ -1,0 +1,12 @@
+# Off-the-shelf LiPo battery packs. Edit this file directly; the web app only reads it.
+# Prices are USD, approximate. resistance_mohm: internal resistance of the whole pack.
+id,name,cells,capacity_mah,c_rating,resistance_mohm,mass_g,price_usd
+cnhl-3s-2200,CNHL 3S 2200mAh 40C,3,2200,40,24,175,19
+gensace-3s-5000,Gens ace 3S 5000mAh 50C,3,5000,50,12,380,42
+tattu-4s-3300,Tattu 4S 3300mAh 45C,4,3300,45,20,360,45
+tattu-4s-5200,Tattu 4S 5200mAh 35C,4,5200,35,16,470,60
+tattu-4s-10000,Tattu 4S 10000mAh 25C,4,10000,25,12,820,110
+tattu-6s-5200,Tattu 6S 5200mAh 35C,6,5200,35,22,720,95
+tattu-6s-10000,Tattu 6S 10000mAh 25C,6,10000,25,16,1270,155
+tattu-6s-16000,Tattu 6S 16000mAh 15C,6,16000,15,14,1950,245
+gensace-6s-22000,Gens ace 6S 22000mAh 25C,6,22000,25,10,2700,340
