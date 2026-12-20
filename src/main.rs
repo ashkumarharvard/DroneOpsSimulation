@@ -1,9 +1,15 @@
 mod cesium;
 mod coords;
+mod file_io;
+mod storage;
+mod trip_page;
+mod trips;
 
 use cesium::{BuildingSource, HoverSample};
 use dioxus::prelude::*;
 use futures_util::StreamExt;
+use trip_page::{TripData, TripStore};
+use trips::Waypoint;
 
 const MAIN_CSS: Asset = asset!("/assets/main.css");
 
@@ -21,6 +27,27 @@ const BUILDING_HEIGHT_THRESHOLD_M: f64 = 2.0;
 enum ViewerEvent {
     Hover(Option<HoverSample>),
     Status(String),
+    Click(Waypoint),
+}
+
+#[derive(Routable, Clone, PartialEq, Debug)]
+#[rustfmt::skip]
+enum Route {
+    #[layout(Shell)]
+        #[route("/")]
+        TripData {},
+        #[route("/drone")]
+        Drone {},
+}
+
+/// Map state shared between the shell and the pages.
+#[derive(Clone, Copy)]
+pub struct MapContext {
+    /// Receives map clicks; set by the page that is currently listening.
+    pub click_handler: Signal<Option<Callback<Waypoint>>>,
+    /// Shows a crosshair cursor over the map while clicks are being recorded.
+    pub crosshair: Signal<bool>,
+    pub status: Signal<Option<String>>,
 }
 
 fn main() {
@@ -29,12 +56,35 @@ fn main() {
 
 #[component]
 fn App() -> Element {
+    rsx! {
+        document::Stylesheet { href: MAIN_CSS }
+        Router::<Route> {}
+    }
+}
+
+#[component]
+fn Drone() -> Element {
+    rsx! {}
+}
+
+/// Layout shared by all pages: the globe, the top navigation bar and the hover readout.
+#[component]
+fn Shell() -> Element {
     let mut hover = use_signal(|| None::<HoverSample>);
     let mut status = use_signal(|| None::<String>);
     let mut ion_enabled = use_signal(|| false);
     let mut buildings = use_signal(|| BuildingSource::OsmBuildings);
     let mut query = use_signal(String::new);
     let mut query_error = use_signal(|| None::<String>);
+    let click_handler = use_signal(|| None::<Callback<Waypoint>>);
+    let crosshair = use_signal(|| false);
+    use_context_provider(|| MapContext {
+        click_handler,
+        crosshair,
+        status,
+    });
+    let mut trip_store = TripStore::provide();
+    let route = use_route::<Route>();
 
     // Cesium callbacks arrive outside the Dioxus runtime, so they are funneled through a channel.
     let events = use_coroutine(move |mut rx: UnboundedReceiver<ViewerEvent>| async move {
@@ -42,6 +92,12 @@ fn App() -> Element {
             match event {
                 ViewerEvent::Hover(sample) => hover.set(sample),
                 ViewerEvent::Status(message) => status.set(Some(message)),
+                ViewerEvent::Click(waypoint) => {
+                    let handler = *click_handler.peek();
+                    if let Some(handler) = handler {
+                        handler.call(waypoint);
+                    }
+                }
             }
         }
     });
@@ -49,6 +105,7 @@ fn App() -> Element {
     let init_viewer = move |_| async move {
         let hover_tx = events.tx();
         let status_tx = events.tx();
+        let click_tx = events.tx();
         let result = cesium::init_viewer(
             CESIUM_CONTAINER_ID,
             ION_TOKEN,
@@ -57,6 +114,13 @@ fn App() -> Element {
             },
             move |message| {
                 let _ = status_tx.unbounded_send(ViewerEvent::Status(message));
+            },
+            move |lat, lon, elevation_m| {
+                let _ = click_tx.unbounded_send(ViewerEvent::Click(Waypoint {
+                    lat,
+                    lon,
+                    elevation_m,
+                }));
             },
         )
         .await;
@@ -100,11 +164,38 @@ fn App() -> Element {
         }
     };
 
+    let on_trip_page = matches!(route, Route::TripData {});
+
     rsx! {
-        document::Stylesheet { href: MAIN_CSS }
         div { class: "app",
-            div { id: CESIUM_CONTAINER_ID, onmounted: init_viewer }
-            div { class: "panel toolbar",
+            div {
+                id: CESIUM_CONTAINER_ID,
+                class: if crosshair() { "crosshair" },
+                onmounted: init_viewer,
+            }
+            header { class: "panel topbar",
+                nav { class: "nav", aria_label: "Pages",
+                    Link {
+                        to: Route::TripData {},
+                        class: "nav-link",
+                        active_class: "active",
+                        onclick: move |_| trip_store.dialog_open.set(true),
+                        "Trip data"
+                    }
+                    Link { to: Route::Drone {}, class: "nav-link", active_class: "active", "Drone" }
+                }
+                if on_trip_page {
+                    button {
+                        class: if (trip_store.dialog_open)() { "toggle active" } else { "toggle" },
+                        aria_pressed: (trip_store.dialog_open)(),
+                        onclick: move |_| {
+                            let open = (trip_store.dialog_open)();
+                            trip_store.dialog_open.set(!open);
+                        },
+                        "Trip dialog"
+                    }
+                }
+                div { class: "spacer" }
                 form { onsubmit: on_search,
                     input {
                         r#type: "text",
@@ -132,6 +223,7 @@ fn App() -> Element {
                     div { class: "error", "{error}" }
                 }
             }
+            Outlet::<Route> {}
             HoverReadout { sample: hover() }
             if let Some(message) = status() {
                 div { class: "panel status", "{message}" }

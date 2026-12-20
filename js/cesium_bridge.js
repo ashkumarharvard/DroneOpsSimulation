@@ -3,9 +3,14 @@
 const ARCGIS_ELEVATION_URL =
   "https://elevation3d.arcgis.com/arcgis/rest/services/WorldElevation3D/Terrain3D/ImageServer";
 
+const MIN_SURFACE_HEIGHT_M = -500;
+const MAX_SURFACE_HEIGHT_M = 9000;
+
 let viewer = null;
 let buildingTileset = null;
 let marker = null;
+let tripSource = null;
+let tripPositions = [];
 
 function cesium() {
   const C = window.Cesium;
@@ -15,8 +20,18 @@ function cesium() {
   return C;
 }
 
-export async function initViewer(containerId, ionToken, onHover, onStatus) {
+export function destroyViewer() {
+  if (viewer && !viewer.isDestroyed()) viewer.destroy();
+  viewer = null;
+  buildingTileset = null;
+  marker = null;
+  tripSource = null;
+  tripPositions = [];
+}
+
+export async function initViewer(containerId, ionToken, onHover, onStatus, onClick) {
   const C = cesium();
+  destroyViewer();
   const hasIon = ionToken.length > 0;
   if (hasIon) {
     C.Ion.defaultAccessToken = ionToken;
@@ -67,6 +82,10 @@ export async function initViewer(containerId, ionToken, onHover, onStatus) {
     lastKey = "";
     onHover(NaN, NaN, NaN, NaN);
   });
+  handler.setInputAction((e) => {
+    const s = samplePosition(C, e.position);
+    if (s) onClick(s.lat, s.lon, s.surface);
+  }, C.ScreenSpaceEventType.LEFT_CLICK);
   viewer.camera.changed.addEventListener(markDirty);
   viewer.camera.moveEnd.addEventListener(markDirty);
   scene.globe.tileLoadProgressEvent.addEventListener(markDirty);
@@ -103,7 +122,10 @@ function samplePosition(C, windowPos) {
     const surface = onTiles && scene.pickPosition(windowPos);
     if (surface) {
       const c = C.Cartographic.fromCartesian(surface);
-      if (c && Number.isFinite(c.height)) surfaceCarto = c;
+      // The depth buffer is unreliable while tiles stream in; reject points far outside Earth's surface range.
+      if (c && Number.isFinite(c.height) && c.height > MIN_SURFACE_HEIGHT_M && c.height < MAX_SURFACE_HEIGHT_M) {
+        surfaceCarto = c;
+      }
     }
   }
 
@@ -178,4 +200,94 @@ export async function setBuildingSource(source) {
     // Photorealistic tiles already contain terrain and imagery.
     scene.globe.show = false;
   }
+}
+
+// overlay: { waypoints: [{lat, lon}], bounding_box: [{lat, lon} x4] | null }
+export function setTripOverlay(json) {
+  if (!viewer) return;
+  const C = cesium();
+  const overlay = JSON.parse(json);
+  if (!tripSource) {
+    tripSource = new C.CustomDataSource("trip");
+    viewer.dataSources.add(tripSource);
+  }
+  const entities = tripSource.entities;
+  entities.suspendEvents();
+  entities.removeAll();
+
+  const box = overlay.bounding_box;
+  if (box) {
+    const ring = box.map((p) => C.Cartesian3.fromDegrees(p.lon, p.lat));
+    entities.add({
+      polygon: {
+        hierarchy: ring,
+        material: C.Color.YELLOW.withAlpha(0.12),
+        classificationType: C.ClassificationType.BOTH,
+      },
+    });
+    entities.add({
+      polyline: {
+        positions: [...ring, ring[0]],
+        width: 3,
+        material: C.Color.YELLOW,
+        clampToGround: true,
+      },
+    });
+  }
+
+  const points = overlay.waypoints.map((p) => C.Cartesian3.fromDegrees(p.lon, p.lat));
+  tripPositions = [...points, ...(box ? box.map((p) => C.Cartesian3.fromDegrees(p.lon, p.lat)) : [])];
+  if (points.length >= 2) {
+    entities.add({
+      polyline: {
+        positions: points,
+        width: 4,
+        material: new C.PolylineOutlineMaterialProperty({
+          color: C.Color.DEEPSKYBLUE,
+          outlineColor: C.Color.WHITE,
+          outlineWidth: 1,
+        }),
+        clampToGround: true,
+      },
+    });
+  }
+  points.forEach((position, i) => {
+    entities.add({
+      position,
+      point: {
+        pixelSize: 12,
+        color: C.Color.DEEPSKYBLUE,
+        outlineColor: C.Color.WHITE,
+        outlineWidth: 2,
+        heightReference: C.HeightReference.CLAMP_TO_GROUND,
+        disableDepthTestDistance: Number.POSITIVE_INFINITY,
+      },
+      label: {
+        text: String(i + 1),
+        font: "bold 14px sans-serif",
+        fillColor: C.Color.WHITE,
+        outlineColor: C.Color.BLACK,
+        outlineWidth: 3,
+        style: C.LabelStyle.FILL_AND_OUTLINE,
+        pixelOffset: new C.Cartesian2(0, -18),
+        heightReference: C.HeightReference.CLAMP_TO_GROUND,
+        disableDepthTestDistance: Number.POSITIVE_INFINITY,
+      },
+    });
+  });
+  entities.resumeEvents();
+}
+
+export function flyToTripOverlay() {
+  if (!viewer || tripPositions.length === 0) return;
+  const C = cesium();
+  const sphere = C.BoundingSphere.fromPoints(tripPositions);
+  // The overlay is clamped to the ground, so lift the sphere onto the loaded terrain.
+  const center = C.Cartographic.fromCartesian(sphere.center);
+  center.height = viewer.scene.globe.getHeight(center) ?? 0;
+  const target = new C.BoundingSphere(C.Cartographic.toCartesian(center), sphere.radius);
+  viewer.camera.flyToBoundingSphere(target, {
+    offset: new C.HeadingPitchRange(0, C.Math.toRadians(-50), Math.max(sphere.radius * 3, 1500)),
+    duration: 2,
+  });
 }

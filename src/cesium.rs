@@ -1,5 +1,7 @@
 //! Rust bindings for `js/cesium_bridge.js`, which wraps the global CesiumJS build.
 
+use crate::coords::LatLon;
+use serde::Serialize;
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen(module = "/js/cesium_bridge.js")]
@@ -10,7 +12,18 @@ extern "C" {
         ion_token: &str,
         on_hover: &Closure<dyn FnMut(f64, f64, f64, f64)>,
         on_status: &Closure<dyn FnMut(String)>,
+        on_click: &Closure<dyn FnMut(f64, f64, f64)>,
     ) -> Result<JsValue, JsValue>;
+
+    #[wasm_bindgen(js_name = destroyViewer)]
+    pub fn destroy_viewer();
+
+    /// Moves the camera to show the current trip overlay.
+    #[wasm_bindgen(js_name = flyToTripOverlay)]
+    pub fn fly_to_trip_overlay();
+
+    #[wasm_bindgen(js_name = setTripOverlay, catch)]
+    fn set_trip_overlay_js(json: &str) -> Result<(), JsValue>;
 
     #[wasm_bindgen(js_name = flyTo, catch)]
     async fn fly_to_js(lat: f64, lon: f64, range_m: f64) -> Result<JsValue, JsValue>;
@@ -68,7 +81,7 @@ impl BuildingSource {
     }
 }
 
-fn js_error(e: JsValue) -> String {
+pub fn js_error(e: JsValue) -> String {
     e.as_string()
         .or_else(|| js_sys_message(&e).filter(|m| !m.is_empty()))
         .unwrap_or_else(|| format!("{e:?}"))
@@ -79,12 +92,15 @@ fn js_sys_message(e: &JsValue) -> Option<String> {
         .map(|err| String::from(err.message()))
 }
 
-/// Creates the Cesium viewer in the element with `container_id`. Returns whether Cesium ion is used.
+/// Creates the Cesium viewer in the element with `container_id`, replacing any previous one.
+/// `on_click` receives the lat, lon and surface height of left clicks on the map.
+/// Returns whether Cesium ion is used.
 pub async fn init_viewer(
     container_id: &str,
     ion_token: &str,
     on_hover: impl FnMut(Option<HoverSample>) + 'static,
     on_status: impl FnMut(String) + 'static,
+    on_click: impl FnMut(f64, f64, f64) + 'static,
 ) -> Result<bool, String> {
     let mut on_hover = on_hover;
     let hover = Closure::<dyn FnMut(f64, f64, f64, f64)>::new(
@@ -99,10 +115,12 @@ pub async fn init_viewer(
         },
     );
     let status = Closure::<dyn FnMut(String)>::new(on_status);
-    let result = init_viewer_js(container_id, ion_token, &hover, &status).await;
-    // The viewer keeps calling these for the lifetime of the page.
+    let click = Closure::<dyn FnMut(f64, f64, f64)>::new(on_click);
+    let result = init_viewer_js(container_id, ion_token, &hover, &status, &click).await;
+    // The viewer keeps calling these until it is destroyed.
     hover.forget();
     status.forget();
+    click.forget();
     result
         .map(|v| v.as_bool().unwrap_or(false))
         .map_err(js_error)
@@ -120,4 +138,16 @@ pub async fn set_building_source(source: BuildingSource) -> Result<(), String> {
         .await
         .map(|_| ())
         .map_err(js_error)
+}
+
+/// Trip geometry drawn on the map: numbered waypoints joined by a route, and an optional square.
+#[derive(Debug, Clone, PartialEq, Serialize, Default)]
+pub struct TripOverlay {
+    pub waypoints: Vec<LatLon>,
+    pub bounding_box: Option<[LatLon; 4]>,
+}
+
+pub fn set_trip_overlay(overlay: &TripOverlay) -> Result<(), String> {
+    let json = serde_json::to_string(overlay).map_err(|e| e.to_string())?;
+    set_trip_overlay_js(&json).map_err(js_error)
 }
