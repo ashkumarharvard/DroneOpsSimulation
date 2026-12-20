@@ -22,7 +22,8 @@ pub fn parse_lat_lon(input: &str) -> Result<LatLon, String> {
     let parts: Vec<String> = if normalized.contains([',', ';']) {
         normalized
             .split([',', ';'])
-            .map(|part| part.split_whitespace().collect())
+            // A half that still has inner spaces (e.g. `4 0.7484`) is rejected by `parse_component`.
+            .map(|part| join_hemisphere_letters(part.split_whitespace()).join(" "))
             .collect()
     } else {
         join_hemisphere_letters(normalized.split_whitespace())
