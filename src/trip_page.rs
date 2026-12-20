@@ -35,23 +35,12 @@ impl TripStore {
         store
     }
 
-    /// Fetches the trips from the server. If the server has none yet, the browser's copy (trips
-    /// saved before the server existed) is uploaded instead of being discarded.
+    /// Fetches the trips from the server, first uploading any saved in this browser before the
+    /// server existed.
     pub async fn reload(mut self) {
         let result = match api::list_trips().await {
-            Ok(list) if list.is_empty() => {
-                let local = self.trips.peek().clone();
-                let mut uploaded = Vec::new();
-                let mut error = None;
-                for trip in local {
-                    match api::create_trip(&trip).await {
-                        Ok(()) => uploaded.push(trip),
-                        Err(e) => error = Some(format!("Could not upload \"{}\": {e}", trip.name)),
-                    }
-                }
-                error.map_or(Ok(uploaded), Err)
-            }
-            other => other,
+            Ok(mut list) => upload_legacy_trips(&mut list).await.map(|()| list),
+            Err(e) => Err(e),
         };
         match result {
             Ok(list) => {
@@ -61,6 +50,22 @@ impl TripStore {
             Err(e) => self.server_error.set(Some(e)),
         }
     }
+}
+
+/// Uploads the trips this browser kept before the trips server existed, skipping any the server
+/// already has (so an interrupted upload resumes), then forgets them.
+async fn upload_legacy_trips(server: &mut Vec<Trip>) -> Result<(), String> {
+    for trip in storage::load_legacy_trips() {
+        if server.iter().any(|t| t.id == trip.id) {
+            continue;
+        }
+        api::create_trip(&trip)
+            .await
+            .map_err(|e| format!("Could not upload \"{}\": {e}", trip.name))?;
+        server.push(trip);
+    }
+    storage::clear_legacy_trips();
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq)]

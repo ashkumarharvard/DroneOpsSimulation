@@ -2,18 +2,34 @@
 
 use crate::trips::{self, Trip};
 
-const TRIPS_KEY: &str = "droneops.trips.v1";
+const TRIPS_KEY: &str = "droneops.trips-cache.v2";
+/// Where trips were kept before the trips server existed; uploaded once, then removed.
+const LEGACY_TRIPS_KEY: &str = "droneops.trips.v1";
 const DRAFT_KEY: &str = "droneops.draft.v1";
 
 fn local_storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok()?
 }
 
-pub fn load_trips() -> Vec<Trip> {
+fn load(key: &str) -> Vec<Trip> {
     local_storage()
-        .and_then(|s| s.get_item(TRIPS_KEY).ok().flatten())
+        .and_then(|s| s.get_item(key).ok().flatten())
         .and_then(|text| trips::from_json(&text).ok())
         .unwrap_or_default()
+}
+
+pub fn load_trips() -> Vec<Trip> {
+    load(TRIPS_KEY)
+}
+
+pub fn load_legacy_trips() -> Vec<Trip> {
+    load(LEGACY_TRIPS_KEY)
+}
+
+pub fn clear_legacy_trips() {
+    if let Some(storage) = local_storage() {
+        let _ = storage.remove_item(LEGACY_TRIPS_KEY);
+    }
 }
 
 pub fn save_trips(trips: &[Trip]) {
