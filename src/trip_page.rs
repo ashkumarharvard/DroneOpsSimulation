@@ -297,6 +297,7 @@ pub fn TripData() -> Element {
                     if !replace || !confirm_discard() {
                         return;
                     }
+                    file_io::use_opened_file();
                     let count = loaded.len();
                     trips.set(loaded);
                     draft.set(None);

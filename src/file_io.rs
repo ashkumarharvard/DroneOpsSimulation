@@ -14,6 +14,10 @@ extern "C" {
 
     #[wasm_bindgen(js_name = openTextFile, catch)]
     async fn open_text_file_js() -> Result<JsValue, JsValue>;
+
+    /// Makes the file last returned by `open_text_file` the target of later saves.
+    #[wasm_bindgen(js_name = useOpenedFile)]
+    pub fn use_opened_file();
 }
 
 pub struct OpenedFile {

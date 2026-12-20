@@ -4,6 +4,7 @@
 const PICKER_TYPES = [{ description: "Trip data (JSON)", accept: { "application/json": [".json"] } }];
 
 let fileHandle = null;
+let openedHandle = null;
 
 function isAbort(e) {
   return e && e.name === "AbortError";
@@ -34,13 +35,19 @@ export async function saveTextFile(suggestedName, text, saveAs) {
   return suggestedName;
 }
 
+// Makes the most recently opened file the save target, once its contents have been accepted.
+export function useOpenedFile() {
+  if (openedHandle) fileHandle = openedHandle;
+  openedHandle = null;
+}
+
 // Returns { name, text }, or null if the user cancelled.
 export async function openTextFile() {
   if (window.showOpenFilePicker) {
     try {
       const [handle] = await window.showOpenFilePicker({ types: PICKER_TYPES });
       const file = await handle.getFile();
-      fileHandle = handle;
+      openedHandle = handle;
       return { name: file.name, text: await file.text() };
     } catch (e) {
       if (isAbort(e)) return null;
