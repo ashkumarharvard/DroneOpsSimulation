@@ -18,8 +18,14 @@ fn load(key: &str) -> Vec<Trip> {
         .unwrap_or_default()
 }
 
+/// The cached trips, or the pre-server trips if this browser has not reached the server yet.
 pub fn load_trips() -> Vec<Trip> {
-    load(TRIPS_KEY)
+    let has_cache = local_storage().is_some_and(|s| s.get_item(TRIPS_KEY).ok().flatten().is_some());
+    if has_cache {
+        load(TRIPS_KEY)
+    } else {
+        load(LEGACY_TRIPS_KEY)
+    }
 }
 
 pub fn load_legacy_trips() -> Vec<Trip> {
