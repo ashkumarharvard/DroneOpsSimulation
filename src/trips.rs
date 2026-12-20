@@ -85,6 +85,13 @@ pub fn from_json(text: &str) -> Result<Vec<Trip>, String> {
             file.version
         ));
     }
+    let mut ids = std::collections::HashSet::new();
+    if let Some(dup) = file.trips.iter().find(|t| !ids.insert(t.id.as_str())) {
+        return Err(format!(
+            "Trip file has more than one trip with id \"{}\"",
+            dup.id
+        ));
+    }
     Ok(file.trips)
 }
 
@@ -190,6 +197,9 @@ mod tests {
         assert!(from_json(r#"{"trips": []}"#).is_err());
         assert!(from_json(r#"{"version": 99, "trips": []}"#).is_err());
         assert_eq!(from_json(r#"{"version": 1, "trips": []}"#).unwrap(), vec![]);
+        let a = Trip::new("same".into(), "A".into());
+        let b = Trip::new("same".into(), "B".into());
+        assert!(from_json(&to_json(&[a, b])).is_err());
     }
 
     #[test]
