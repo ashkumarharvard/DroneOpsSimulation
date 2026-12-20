@@ -2,7 +2,8 @@
 //!
 //! Each trial flies the mission once with gusts drawn from Dryden turbulence (MIL-F-8785C),
 //! modeled as a first-order Gauss-Markov process along the flown distance so gusts are
-//! correlated over the Dryden length scales. The forecast gust sets a floor on the horizontal
+//! correlated over the Dryden length scales. The process runs at unit variance and is scaled by
+//! each sample's intensity, so a change in turbulence takes effect at once. The forecast gust sets a floor on the horizontal
 //! intensity (the gust is taken as a 3-sigma peak). A trial fails if a gust exceeds what the
 //! drone can hold against, a rotor or current limit is reached, or the battery runs into its
 //! reserve.
@@ -43,13 +44,14 @@ pub fn correlations(distance_m: f64, agl_m: f64) -> [f64; 3] {
     [h, h, w]
 }
 
-/// The next gust of the Gauss-Markov process, keeping its standard deviations at `sigma`.
-pub fn next_gust(prev: [f64; 3], sigma: [f64; 3], corr: [f64; 3], rng: &mut StdRng) -> [f64; 3] {
-    let mut g = [0.0; 3];
-    for i in 0..3 {
-        g[i] = corr[i] * prev[i] + (1.0 - corr[i] * corr[i]).sqrt() * sigma[i] * normal(rng);
-    }
-    g
+/// The next state of the unit-variance Gauss-Markov process.
+pub fn next_state(prev: [f64; 3], corr: [f64; 3], rng: &mut StdRng) -> [f64; 3] {
+    std::array::from_fn(|i| corr[i] * prev[i] + (1.0 - corr[i] * corr[i]).sqrt() * normal(rng))
+}
+
+/// The gust for process state `z` at intensities `sigma`.
+pub fn gust(z: [f64; 3], sigma: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|i| z[i] * sigma[i])
 }
 
 /// Sample `s` flown in gust `g` (east, north, up): the air moves with the gust, so the drone's
@@ -86,17 +88,18 @@ pub fn limits(c: &Candidate, rho: f64) -> Limits {
 
 /// One flight of the mission through random gusts; whether it completes.
 pub fn trial(c: &Candidate, samples: &[FlightSample], lim: &Limits, rng: &mut StdRng) -> bool {
-    let (mut gust, mut used_wh) = ([0.0; 3], 0.0);
+    let (mut z, mut used_wh) = ([0.0; 3], 0.0);
     let mut corr = [0.0; 3];
     for s in samples {
-        gust = next_gust(gust, gust_sigmas(s), corr, rng);
+        z = next_state(z, corr, rng);
         corr = correlations(air_distance(s), s.agl_m);
-        let p = perturb(s, gust);
-        if p.air_e_ms.hypot(p.air_n_ms) > lim.gust_ms || gust[2].abs() > lim.vertical_gust_ms {
+        let g = gust(z, gust_sigmas(s));
+        let p = perturb(s, g);
+        if p.air_e_ms.hypot(p.air_n_ms) > lim.gust_ms || g[2].abs() > lim.vertical_gust_ms {
             return false;
         }
         match fly_step(c, &p) {
-            Ok(step) => used_wh += step.power_w * s.dt_s / 3600.0,
+            Ok(step) => used_wh += step.drawn_wh(s.dt_s),
             Err(_) => return false,
         }
     }
@@ -142,11 +145,12 @@ mod tests {
     fn gauss_markov_gusts_keep_their_intensity_and_correlation() {
         let mut rng = StdRng::seed_from_u64(2);
         let (sigma, corr) = ([2.0, 2.0, 1.0], [0.8, 0.8, 0.5]);
-        let mut g = [0.0; 3];
+        let (mut z, mut g) = ([0.0; 3], [0.0; 3]);
         let (mut sum_sq, mut lag) = (0.0, 0.0);
         let n = 50_000;
         for _ in 0..n {
-            let next = next_gust(g, sigma, corr, &mut rng);
+            z = next_state(z, corr, &mut rng);
+            let next = gust(z, sigma);
             sum_sq += next[0] * next[0];
             lag += next[0] * g[0];
             g = next;
@@ -154,6 +158,13 @@ mod tests {
         let var = sum_sq / n as f64;
         assert!((var - 4.0).abs() < 0.3, "{var}");
         assert!((lag / sum_sq - 0.8).abs() < 0.03);
+    }
+
+    #[test]
+    fn a_change_in_intensity_applies_at_once() {
+        let z = [0.5, -1.0, 2.0];
+        assert_eq!(gust(z, [1.0, 1.0, 1.0]), z);
+        assert_eq!(gust(z, [4.0, 4.0, 0.5]), [2.0, -4.0, 1.0]);
     }
 
     #[test]

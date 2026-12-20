@@ -1,7 +1,7 @@
 //! Flying a candidate drone through a planned mission, sample by sample.
 
 use super::candidate::Candidate;
-use super::electric::loaded_voltage;
+use super::electric::{loaded_voltage, open_voltage};
 use super::flight::steady_loads;
 use super::powertrain::RotorState;
 use super::tolerance::{required_gust, required_vertical_gust};
@@ -36,7 +36,17 @@ pub struct Step {
     pub thrust_n: f64,
     pub battery_current_a: f64,
     pub battery_voltage_v: f64,
+    /// Power delivered to the electronics.
     pub power_w: f64,
+    /// Power drawn from the cells' charge: `power_w` plus the pack's internal losses.
+    pub drawn_w: f64,
+}
+
+impl Step {
+    /// Energy drawn from the pack (at its nominal voltage) over `dt_s`.
+    pub fn drawn_wh(&self, dt_s: f64) -> f64 {
+        self.drawn_w * dt_s / J_PER_WH
+    }
 }
 
 /// The rotor states that fly sample `s`.
@@ -61,6 +71,7 @@ pub fn fly_step(c: &Candidate, s: &FlightSample) -> Result<Step, &'static str> {
         thrust_n: loads.thrust_n,
         battery_current_a: current,
         battery_voltage_v: loaded_voltage(c.battery, current),
+        drawn_w: open_voltage(c.battery) * current,
         power_w: rotors.iter().map(|r| r.input_power_w).sum::<f64>() + c.avionics.power_w,
     })
 }
@@ -82,7 +93,7 @@ pub fn fly(
     let mut flown = Flown::default();
     for s in samples {
         let step = fly_step(c, s)?;
-        flown.energy_wh += step.power_w * s.dt_s / J_PER_WH;
+        flown.energy_wh += step.drawn_wh(s.dt_s);
         for r in &step.rotors {
             flown.peak_motor_current_a = flown.peak_motor_current_a.max(r.current_a);
             flown.max_rpm = flown.max_rpm.max(r.rpm);
@@ -243,6 +254,13 @@ pub mod tests {
             flown.energy_wh
         );
         assert!(flown.max_rpm > 4000.0 && flown.peak_motor_current_a > 1.0);
+        // The pack's internal losses come out of its charge too.
+        let mut delivered_wh = 0.0;
+        fly(&c, &samples, |s, step, _| {
+            delivered_wh += step.power_w * s.dt_s / J_PER_WH
+        })
+        .unwrap();
+        assert!(flown.energy_wh > delivered_wh, "{delivered_wh}");
 
         let rows = timeline(&c, &samples).unwrap();
         assert_eq!(rows.len(), samples.len());
