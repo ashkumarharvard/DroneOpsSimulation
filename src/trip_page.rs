@@ -644,7 +644,13 @@ fn FlightPanel(trip: Trip, saved: bool) -> Element {
                 let result = api::download_weather(&id).await;
                 busy.set(None);
                 match result {
-                    Ok(_) => weather.restart(),
+                    Ok(_) => {
+                        // A plan made with the previous forecast no longer applies.
+                        if plan.peek().as_ref().is_some_and(|(t, _)| t.id == id) {
+                            plan.set(None);
+                        }
+                        weather.restart();
+                    }
                     Err(e) => error.set(Some(e)),
                 }
             }
