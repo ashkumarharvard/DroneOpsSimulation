@@ -109,11 +109,17 @@ function samplePosition(C, windowPos) {
 
   const carto = surfaceCarto ?? groundCarto;
   if (!carto) return null;
+  // Over 3D tiles the camera ray hits terrain behind the roof, so read the terrain directly beneath it.
+  const ground = surfaceCarto
+    ? scene.globe.show
+      ? scene.globe.getHeight(surfaceCarto)
+      : undefined
+    : groundCarto?.height;
   return {
     lat: C.Math.toDegrees(carto.latitude),
     lon: C.Math.toDegrees(carto.longitude),
     surface: carto.height,
-    ground: groundCarto ? groundCarto.height : NaN,
+    ground: ground ?? NaN,
   };
 }
 
