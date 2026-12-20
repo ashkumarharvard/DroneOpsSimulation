@@ -193,14 +193,24 @@ pub fn TripData() -> Element {
                 notice.set(Notice::info(format!("Saved {name}")));
                 file_name.set(Some(name));
             }
-            Ok(None) => notice.set(Notice::info(
+            Ok(None) if storage::load_trips() == *trips.peek() => notice.set(Notice::info(
                 "File not saved; trips are kept in this browser",
+            )),
+            Ok(None) => notice.set(Notice::error(
+                "File not saved and browser autosave failed: changes will be lost on reload",
             )),
             Err(e) => notice.set(Notice::error(format!("Could not save file: {e}"))),
         }
     };
 
-    let persist = move || storage::save_trips(&trips.peek());
+    // Returns false (and shows why) if the trips could not be kept in the browser.
+    let mut persist = move || match storage::save_trips(&trips.peek()) {
+        Ok(()) => true,
+        Err(e) => {
+            notice.set(Notice::error(format!("Trips not autosaved: {e}")));
+            false
+        }
+    };
 
     let new_trip = move |_| {
         if !confirm_discard() {
@@ -248,8 +258,9 @@ pub fn TripData() -> Element {
             draft.set(None);
             mode.set(ClickMode::Off);
         }
-        persist();
-        notice.set(Notice::info(format!("Deleted \"{name}\"")));
+        if persist() {
+            notice.set(Notice::info(format!("Deleted \"{name}\"")));
+        }
         if file_name.peek().is_some() {
             write_file(false).await;
         }
@@ -302,11 +313,12 @@ pub fn TripData() -> Element {
                     trips.set(loaded);
                     draft.set(None);
                     mode.set(ClickMode::Off);
-                    persist();
-                    notice.set(Notice::info(format!(
-                        "Loaded {count} trips from {}",
-                        file.name
-                    )));
+                    if persist() {
+                        notice.set(Notice::info(format!(
+                            "Loaded {count} trips from {}",
+                            file.name
+                        )));
+                    }
                     file_name.set(Some(file.name));
                 }
                 Err(e) => notice.set(Notice::error(format!("{}: {e}", file.name))),

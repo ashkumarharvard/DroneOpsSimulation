@@ -15,8 +15,9 @@ pub fn load_trips() -> Vec<Trip> {
         .unwrap_or_default()
 }
 
-pub fn save_trips(trips: &[Trip]) {
-    if let Some(storage) = local_storage() {
-        let _ = storage.set_item(TRIPS_KEY, &trips::to_json(trips));
-    }
+pub fn save_trips(trips: &[Trip]) -> Result<(), String> {
+    local_storage()
+        .ok_or("Browser storage is unavailable")?
+        .set_item(TRIPS_KEY, &trips::to_json(trips))
+        .map_err(|_| "Browser storage is full or blocked".to_string())
 }
