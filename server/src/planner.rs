@@ -268,28 +268,35 @@ impl Aircraft {
         let mut best: Option<Cost> = None;
         let mut va = self.min_airspeed_ms;
         while va <= self.max_airspeed_ms + 1e-9 {
-            if va > cross {
-                let ground = along + (va * va - cross * cross).sqrt();
-                if ground > 0.5 {
-                    let t = horizontal_m / ground;
-                    let vz = climb_m / t;
-                    if vz <= self.max_climb_ms
-                        && -vz <= self.max_descent_ms
-                        && self.has_thrust(va, vz, rho)
-                    {
-                        let p = self.level_power(va, rho) * self.gust_factor(air, va)
-                            + self.climb_power(vz);
-                        let energy = p * t;
-                        if best.is_none_or(|b| energy < b.energy_j) {
-                            best = Some(Cost {
-                                energy_j: energy,
-                                time_s: t,
-                                distance_m: horizontal_m.hypot(climb_m),
-                                headwind_m: -along * t,
-                                density_s: rho * t,
-                                max_crosswind_ms: cross,
-                            });
-                        }
+            // Air speed along the track: forward, or backward into a tailwind stronger than the
+            // aircraft (heading upwind and drifting forward slowly, e.g. to keep a climb rate).
+            let along_air = if va > cross {
+                (va * va - cross * cross).sqrt()
+            } else {
+                -1.0
+            };
+            for ground in [along + along_air, along - along_air] {
+                if along_air < 0.0 || ground <= 0.5 {
+                    continue;
+                }
+                let t = horizontal_m / ground;
+                let vz = climb_m / t;
+                if vz <= self.max_climb_ms
+                    && -vz <= self.max_descent_ms
+                    && self.has_thrust(va, vz, rho)
+                {
+                    let p = self.level_power(va, rho) * self.gust_factor(air, va)
+                        + self.climb_power(vz);
+                    let energy = p * t;
+                    if best.is_none_or(|b| energy < b.energy_j) {
+                        best = Some(Cost {
+                            energy_j: energy,
+                            time_s: t,
+                            distance_m: horizontal_m.hypot(climb_m),
+                            headwind_m: -along * t,
+                            density_s: rho * t,
+                            max_crosswind_ms: cross,
+                        });
                     }
                 }
             }
@@ -1000,6 +1007,10 @@ mod tests {
         assert!(head.energy_j > tail.energy_j * 1.5);
         assert!(head.headwind_m > 0.0 && tail.headwind_m < 0.0);
         assert!(a.piece(wind(25.0), Some([0.0, 1.0]), 1000.0, 0.0).is_none());
+        // A steep climb in a 15 m/s tailwind: flying forward is too fast to climb 100 m in 300 m
+        // at 3 m/s, but heading upwind and drifting forward at no more than 9 m/s works.
+        let climb = a.piece(wind(15.0), east, 300.0, 100.0).unwrap();
+        assert!(300.0 / climb.time_s <= 9.0 + 1e-9);
         // Gusts cost energy.
         let gusty = Air {
             gust: 12.0,
