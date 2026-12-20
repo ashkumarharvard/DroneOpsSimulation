@@ -275,9 +275,10 @@ pub fn TripData() -> Element {
     };
 
     let save_trip = move |_| async move {
-        let Some(mut trip) = draft.peek().clone() else {
+        let Some(edited) = draft.peek().clone() else {
             return;
         };
+        let mut trip = edited.clone();
         trip.name = trip.name.trim().to_string();
         if let Err(e) = trip.validate() {
             notice.set(Notice::error(e));
@@ -302,8 +303,11 @@ pub fn TripData() -> Element {
             "Saved \"{}\" to {DATA_FILE}",
             trip.name
         )));
-        draft.set(Some(trip));
-        mode.set(ClickMode::Off);
+        // Edits made while the request was in flight stay in the draft, unsaved.
+        if draft.peek().as_ref() == Some(&edited) {
+            draft.set(Some(trip));
+            mode.set(ClickMode::Off);
+        }
     };
 
     let close_editor = move |_| {
