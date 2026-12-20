@@ -141,19 +141,20 @@ fn wrap_lon(lon: f64) -> f64 {
 /// outermost ones on every side.
 pub fn enclosing_square(waypoints: &[Waypoint], margin_m: f64) -> Option<BoundingBox> {
     let reference = centroid(waypoints)?;
-    let (m_lat, m_lon) = meters_per_degree(reference.lat);
     let (mut south, mut north) = (f64::INFINITY, f64::NEG_INFINITY);
     let (mut west, mut east) = (f64::INFINITY, f64::NEG_INFINITY);
     for w in waypoints {
-        let y = (w.lat - reference.lat) * m_lat;
-        let x = wrap_lon(w.lon - reference.lon) * m_lon;
-        (south, north) = (south.min(y), north.max(y));
-        (west, east) = (west.min(x), east.max(x));
+        let dlon = wrap_lon(w.lon - reference.lon);
+        (south, north) = (south.min(w.lat), north.max(w.lat));
+        (west, east) = (west.min(dlon), east.max(dlon));
     }
+    let center_lat = (south + north) / 2.0;
+    // Same scale `square_corners` uses, so the drawn square keeps the full margin.
+    let (m_lat, m_lon) = meters_per_degree(center_lat);
     Some(BoundingBox {
-        center_lat: reference.lat + (south + north) / 2.0 / m_lat,
-        center_lon: wrap_lon(reference.lon + (west + east) / 2.0 / m_lon),
-        side_m: (north - south).max(east - west) + 2.0 * margin_m,
+        center_lat,
+        center_lon: wrap_lon(reference.lon + (west + east) / 2.0),
+        side_m: ((north - south) * m_lat).max((east - west) * m_lon) + 2.0 * margin_m,
     })
 }
 
@@ -317,6 +318,28 @@ mod tests {
             assert!(p.lat > sw.lat && p.lat < ne.lat && p.lon > sw.lon && p.lon < ne.lon);
         }
         assert!(enclosing_square(&[], 1000.0).is_none());
+    }
+
+    #[test]
+    fn enclosing_square_contains_poleward_clusters() {
+        let points = [
+            wp(60.0, 10.0),
+            wp(60.0, 10.4),
+            wp(60.1, 10.0),
+            wp(60.1, 10.4),
+            wp(59.8, 10.2),
+        ];
+        let b = enclosing_square(&points, 1000.0).unwrap();
+        let center = LatLon {
+            lat: b.center_lat,
+            lon: b.center_lon,
+        };
+        let [sw, _, ne, _] = square_corners(center, b.side_m).unwrap();
+        let (m_lat, m_lon) = meters_per_degree(b.center_lat);
+        for p in points {
+            assert!((p.lat - sw.lat) * m_lat >= 999.0 && (ne.lat - p.lat) * m_lat >= 999.0);
+            assert!((p.lon - sw.lon) * m_lon >= 999.0 && (ne.lon - p.lon) * m_lon >= 999.0);
+        }
     }
 
     #[test]
