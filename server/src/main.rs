@@ -115,6 +115,16 @@ impl Store {
         Ok(self.design_dir.join(id))
     }
 
+    /// Removes the trip's planned mission and drone design.
+    async fn remove_design(self: &Arc<Self>, id: String) -> ApiResult<()> {
+        let Ok(design) = self.design_path(&id) else {
+            return Ok(());
+        };
+        tokio::task::spawn_blocking(move || design_routes::remove_dir(&design))
+            .await
+            .map_err(internal)?
+    }
+
     /// Removes the trip's weather and everything derived from it.
     async fn remove_weather(self: &Arc<Self>, id: String) -> ApiResult<()> {
         let (Ok(weather), Ok(design)) = (self.weather_path(&id), self.design_path(&id)) else {
@@ -242,20 +252,25 @@ async fn update_trip(
     }
     validate(&trip)?;
     let saved = trip.clone();
-    let box_changed = store
+    let (box_changed, route_changed) = store
         .run(true, move |all| {
             let existing = all
                 .iter_mut()
                 .find(|t| t.id == id)
                 .ok_or_else(|| not_found(&id))?;
-            let changed = existing.bounding_box != trip.bounding_box;
+            let changed = (
+                existing.bounding_box != trip.bounding_box,
+                existing.waypoints != trip.waypoints,
+            );
             *existing = trip;
             Ok(changed)
         })
         .await?;
-    // The weather covers the old box only.
+    // The weather covers the old box only; a planned path and design fit the old route only.
     if box_changed {
         store.remove_weather(saved.id.clone()).await?;
+    } else if route_changed {
+        store.remove_design(saved.id.clone()).await?;
     }
     Ok(Json(saved))
 }
@@ -352,9 +367,10 @@ async fn download_weather(
                     "The trip changed during the download. Get weather again.".into(),
                 ));
             }
+            let summary = weather::write_store(&path, &data).map_err(internal)?;
             // Paths and designs made with the old forecast no longer apply.
             design_routes::remove_dir(&design)?;
-            weather::write_store(&path, &data).map_err(internal)
+            Ok(summary)
         })
         .await
         .map(Json)
@@ -389,7 +405,7 @@ async fn plan_path(
             Ok((trip, data, forecast_of(&path)))
         })
         .await?;
-    let planned_box = trip.bounding_box;
+    let (planned_box, planned_route) = (trip.bounding_box, trip.waypoints.clone());
     let trip_id = trip.id.clone();
     let mission = tokio::task::spawn_blocking(move || {
         planner::plan_trip(&trip, &data, chrono::Utc::now().timestamp())
@@ -401,9 +417,9 @@ async fn plan_path(
     // Saved under the trips lock, and only if the trip and its forecast are unchanged.
     store
         .run(false, move |all| {
-            let same_trip = all
-                .iter()
-                .any(|t| t.id == trip_id && t.bounding_box == planned_box);
+            let same_trip = all.iter().any(|t| {
+                t.id == trip_id && t.bounding_box == planned_box && t.waypoints == planned_route
+            });
             let same_weather = forecast.is_some() && forecast_of(&weather) == forecast;
             if !(same_trip && same_weather) {
                 return Err((
@@ -701,7 +717,12 @@ mod tests {
         renamed.name = "Renamed".into();
         send(&app, "PUT", "/api/trips/trip-1", Some(&renamed)).await;
         assert!(store.is_dir() && design.is_dir());
-        let mut reboxed = renamed.clone();
+        // Moving a waypoint inside the same box keeps the weather but not the path's design.
+        let mut rerouted = renamed.clone();
+        rerouted.waypoints[0].lat += 0.001;
+        send(&app, "PUT", "/api/trips/trip-1", Some(&rerouted)).await;
+        assert!(store.is_dir() && !design.exists());
+        let mut reboxed = rerouted.clone();
         reboxed.bounding_box = None;
         send(&app, "PUT", "/api/trips/trip-1", Some(&reboxed)).await;
         assert!(!store.exists() && !design.exists());
