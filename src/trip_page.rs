@@ -35,9 +35,25 @@ impl TripStore {
         store
     }
 
-    /// Fetches the trips from the server.
+    /// Fetches the trips from the server. If the server has none yet, the browser's copy (trips
+    /// saved before the server existed) is uploaded instead of being discarded.
     pub async fn reload(mut self) {
-        match api::list_trips().await {
+        let result = match api::list_trips().await {
+            Ok(list) if list.is_empty() => {
+                let local = self.trips.peek().clone();
+                let mut uploaded = Vec::new();
+                let mut error = None;
+                for trip in local {
+                    match api::create_trip(&trip).await {
+                        Ok(()) => uploaded.push(trip),
+                        Err(e) => error = Some(format!("Could not upload \"{}\": {e}", trip.name)),
+                    }
+                }
+                error.map_or(Ok(uploaded), Err)
+            }
+            other => other,
+        };
+        match result {
             Ok(list) => {
                 self.trips.set(list);
                 self.server_error.set(None);
