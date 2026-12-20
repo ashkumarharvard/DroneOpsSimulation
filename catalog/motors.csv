@@ -1,0 +1,14 @@
+# Off-the-shelf brushless motors. Edit this file directly; the web app only reads it.
+# Prices (USD, approximate) and masses are per motor; every design uses four.
+# min_cells/max_cells: LiPo cell counts (S) the motor is rated for. max_prop_in: largest rated propeller.
+id,name,kv_rpm_per_v,resistance_ohm,no_load_current_a,max_current_a,min_cells,max_cells,max_prop_in,mass_g,price_usd
+racerstar-br2212-1000,Racerstar BR2212 1000KV,1000,0.140,0.5,15,2,3,10,49,9
+emax-mt2213-935,EMAX MT2213 935KV,935,0.117,0.3,18,3,4,10,55,16
+sunnysky-x2212-980,SunnySky X2212 980KV,980,0.133,0.4,20,2,4,11,56,22
+tmotor-mn2212-920,T-Motor MN2212 KV920,920,0.130,0.4,15,3,4,10,55,45
+emax-mt3110-480,EMAX MT3110 480KV,480,0.138,0.3,23,4,6,15,76,38
+tmotor-mn3110-470,T-Motor MN3110 KV470,470,0.123,0.4,22,4,6,15,78,70
+sunnysky-v3508-380,SunnySky V3508 380KV,380,0.110,0.4,25,4,6,16,104,55
+tmotor-mn3508-380,T-Motor MN3508 KV380,380,0.103,0.5,27,4,6,16,103,90
+tmotor-mn4014-330,T-Motor MN4014 KV330,330,0.096,0.5,30,6,6,18,150,110
+tmotor-mn5212-340,T-Motor MN5212 KV340,340,0.072,0.8,40,6,6,18,248,150

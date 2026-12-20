@@ -1,0 +1,15 @@
+# Off-the-shelf propellers. Edit this file directly; the web app only reads it.
+# Prices (USD, approximate) and masses are per propeller; every design uses four.
+# chord_ratio: blade chord at 75% of the radius divided by the radius.
+# cd0: zero-lift drag coefficient of the blade sections (lower for thin carbon blades).
+id,name,material,diameter_in,pitch_in,blades,chord_ratio,cd0,mass_g,price_usd
+gemfan-8045,Gemfan 8045 2-blade,glass-fiber nylon,8,4.5,2,0.16,0.014,9,1.5
+apc-8x45mr,APC 8x4.5MR,glass-filled nylon,8,4.5,2,0.15,0.012,12,4.5
+hqprop-9x45x3,HQProp 9x4.5x3 3-blade,polycarbonate,9,4.5,3,0.13,0.015,11,2.5
+dji-1045,1045 self-tightening (DJI style),nylon,10,4.5,2,0.15,0.015,13,1.5
+apc-10x47sf,APC 10x4.7SF,glass-filled nylon,10,4.7,2,0.15,0.012,20,5.5
+apc-11x47sf,APC 11x4.7SF,glass-filled nylon,11,4.7,2,0.15,0.012,25,6.0
+tmotor-p13x44,T-Motor P13x4.4,carbon fiber,13,4.4,2,0.12,0.010,16,24
+tmotor-p15x5,T-Motor P15x5,carbon fiber,15,5.0,2,0.12,0.010,22,30
+tmotor-p16x54,T-Motor P16x5.4,carbon fiber,16,5.4,2,0.115,0.010,26,35
+tmotor-p18x61,T-Motor P18x6.1,carbon fiber,18,6.1,2,0.11,0.010,38,45

@@ -1,6 +1,8 @@
 mod api;
 mod cesium;
 mod coords;
+mod drone;
+mod drone_page;
 mod planning;
 mod storage;
 mod trip_page;
@@ -65,7 +67,7 @@ fn App() -> Element {
 
 #[component]
 fn Drone() -> Element {
-    rsx! {}
+    rsx! { drone_page::DronePage {} }
 }
 
 /// Layout shared by all pages: the globe, the top navigation bar and the hover readout.

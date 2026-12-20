@@ -5,7 +5,9 @@ A Rust + [Dioxus](https://dioxuslabs.com) web app (compiled to WebAssembly) that
 - Enter `lat, lon` in the search box (e.g. `40.7484, -73.9857`, `40.7484 -73.9857` or `40.7484N 73.9857W`) and press **Go** to fly there.
 - Hover over the map to see latitude, longitude and elevation under the cursor. Over a building, the readout also shows the ground elevation and the height above ground.
 - Pick the 3D building source from the dropdown.
-- The top bar switches between the **Trip data** and **Drone** pages (Drone is empty for now).
+- The top bar switches between the **Trip data** and **Drone** pages.
+
+See [docs/ALGORITHMS.md](docs/ALGORITHMS.md) for every algorithm the simulation uses, with flow and sequence diagrams.
 
 ## Trip data
 
@@ -84,6 +86,38 @@ Weather API:
 | `POST` | `/api/trips/{id}/weather` | Download the weather for the trip's saved bounding box |
 | `POST` | `/api/trips/{id}/plan` | Plan every leg with the stored weather, departing now |
 
+## Drone design
+
+The **Drone** page designs the cheapest quadcopter, built from off-the-shelf parts, that can fly a trip's planned path with a given cargo. Pick a trip that has been planned ("Plan path"), enter the cargo in kg and click **Design drone**.
+
+**Parts catalog** (`catalog/*.csv`): propellers, motors, ESCs, batteries, frames (material, arm length, largest propeller) and avionics, with approximate prices, masses and electrical specs. The web app only reads these files (`GET /api/catalog`); edit them directly and design again. `DRONEOPS_CATALOG_DIR` points the server at another catalog.
+
+**Propulsion model** (`server/src/design/`):
+
+- `bemt.rs`: blade element momentum theory with Prandtl tip loss gives each propeller's thrust and torque, tabulated against advance ratio.
+- `electric.rs`, `powertrain.rs`: motor (Kv, winding resistance, no-load current), ESC efficiency and battery voltage sag give each rotor's rpm, current and power for a thrust, and the limits it must stay within.
+- `airframe.rs`, `flight.rs`: X-quad layout, frame drag and the mixer that splits thrust and moments between the 4 rotors.
+- `mission.rs`: flies the planned path (takeoff, every leg, landing) in the stored weather, sample by sample.
+- `tolerance.rs`: the strongest horizontal and vertical gust the drone can hold against with 20% of thrust kept for control, against RRFS gusts and Dryden (MIL-F-8785C) turbulence.
+
+A design passes when the props fit, thrust-to-weight is at least 2 at the lowest air density on the route, current and voltage stay within the motor, ESC and battery limits, the mission uses at most 80% of the battery, it tolerates the mission's gusts, and it completes at least 95% of 200 Monte Carlo flights. Cargo is added to the takeoff mass in every check.
+
+**Search** (`genetic.rs`, `montecarlo.rs`): a genetic algorithm over the five part choices (frame, motor, ESC, propeller, battery) instead of trying every combination. Fitness is cost plus a penalty that grows with how badly a design fails. It uses tournament selection, uniform crossover, mutation, repair of incompatible batteries and propellers, elitism, 4 independent populations and a local search at the end. With the starter catalog it evaluates about 10% of the 37,800 combinations, and a unit test checks that it finds the same cheapest design as brute force. The cheapest passing designs then fly the mission 200 times through random, correlated Dryden gusts; the answer is the cheapest that completes at least 95% of them. Each listed design also reports the most cargo it can carry on the mission.
+
+**Outputs** (`data/designs/<trip-id>/`, deleted with the trip or when its plan or weather changes):
+
+- `configurations.csv`: every design the search evaluated, cheapest passing first, with cost, mass, margins, gust tolerance, success probability and why it fails.
+- `rotor_speeds.csv`: for the cheapest design, each of the 4 rotors' rpm and current, battery voltage, current and energy used, with time, position, altitude, wind and air density, from takeoff to landing.
+
+Design API:
+
+| Method | Path | Action |
+| --- | --- | --- |
+| `GET` | `/api/catalog` | The parts catalog |
+| `POST` | `/api/trips/{id}/design` | Design for the trip's saved plan; body `{"cargo_kg": 1.5}` (optional, default 0) |
+| `GET` | `/api/trips/{id}/design` | The last design summary (404 if none) |
+| `GET` | `/api/trips/{id}/design/configurations.csv`, `.../rotor_speeds.csv` | The design's CSV files |
+
 ## Data sources
 
 | Data | With a Cesium ion token | Without a token |
@@ -115,7 +149,7 @@ CESIUM_ION_TOKEN=<your token> dx bundle --platform web --release
 DRONEOPS_STATIC_DIR=target/dx/drone-ops-simulation/release/web/public cargo run --release -p droneops-server
 ```
 
-Server settings: `DRONEOPS_DATA_FILE` (default `data/trips.json`), `DRONEOPS_ADDR` (default `127.0.0.1:8081`), `DRONEOPS_STATIC_DIR` (optional).
+Server settings: `DRONEOPS_DATA_FILE` (default `data/trips.json`), `DRONEOPS_CATALOG_DIR` (default `catalog`), `DRONEOPS_ADDR` (default `127.0.0.1:8081`), `DRONEOPS_STATIC_DIR` (optional).
 
 ## Layout
 
@@ -127,6 +161,8 @@ Server settings: `DRONEOPS_DATA_FILE` (default `data/trips.json`), `DRONEOPS_ADD
 - `src/planning.rs`: weather summary and flight plan types shared with the server.
 - `server/`: trips server (axum) that stores all trips in one JSON file; reuses `src/trips.rs`.
 - `server/src/weather.rs`: RRFS download, GRIB2 decoding and the Zarr store; `server/src/terrain.rs`: terrain tiles; `server/src/planner.rs`: air density, power model and RRT*.
+- `src/drone_page.rs`, `src/drone.rs`: the Drone page and the catalog and design types shared with the server.
+- `server/src/design/`: propulsion model, genetic search and Monte Carlo trials; `server/src/design_routes.rs`: design API; `catalog/`: parts CSVs.
 - `src/coords.rs`: coordinate parsing and formatting (unit tested with `cargo test`).
 - `src/cesium.rs`: `wasm-bindgen` bindings to the Cesium bridge.
 - `js/cesium_bridge.js`: viewer setup, hover and click picking, fly-to, 3D tile loading and trip overlays. CesiumJS itself is loaded from a CDN in `index.html`.

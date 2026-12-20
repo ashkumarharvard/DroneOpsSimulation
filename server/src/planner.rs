@@ -8,6 +8,7 @@ use crate::trips::{self, Trip};
 use crate::weather::{iso, TripWeather, WeatherGrid};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
+use serde::{Deserialize, Serialize};
 
 /// Lowest and highest flight height above ground (400 ft is the FAA Part 107 limit).
 pub const MIN_AGL_M: f64 = 30.0;
@@ -16,6 +17,8 @@ pub const MAX_AGL_M: f64 = 120.0;
 pub const WAYPOINT_AGL_M: f64 = 50.0;
 /// Terrain clearance and wind are checked at most this far apart along a path.
 const SAMPLE_SPACING_M: f64 = 10.0;
+/// Longest piece of path summarized by one mission sample.
+const MISSION_SAMPLE_M: f64 = 50.0;
 const RRT_ITERATIONS: usize = 2500;
 const GOAL_BIAS: f64 = 0.1;
 const MAX_NEIGHBORS: usize = 24;
@@ -239,70 +242,129 @@ impl Aircraft {
         horizontal_m: f64,
         climb_m: f64,
     ) -> Option<Cost> {
-        let rho = air.density;
-        let Some(d) = dir else {
-            let rate = if climb_m >= 0.0 {
-                self.max_climb_ms
-            } else {
-                self.max_descent_ms
-            };
-            let t = climb_m.abs() / rate;
-            let va = air.u.hypot(air.v);
-            let vz = climb_m / t.max(1e-9);
-            if !self.has_thrust(va, vz, rho) {
-                return None;
-            }
-            let p = self.level_power(va, rho) * self.gust_factor(air, va) + self.climb_power(vz);
-            return Some(Cost {
-                energy_j: p * t,
-                time_s: t,
-                distance_m: climb_m.abs(),
-                headwind_m: 0.0,
-                density_s: rho * t,
-                max_crosswind_ms: va,
-            });
+        let m = self.motion(air, dir, horizontal_m, climb_m)?;
+        Some(Cost {
+            energy_j: m.power_w * m.time_s,
+            time_s: m.time_s,
+            distance_m: horizontal_m.hypot(climb_m),
+            headwind_m: -m.tailwind_ms * m.time_s,
+            density_s: air.density * m.time_s,
+            max_crosswind_ms: m.crosswind_ms,
+        })
+    }
+
+    /// The least-energy way to fly a piece of path; vertical when `dir` is `None`.
+    pub fn motion(
+        &self,
+        air: Air,
+        dir: Option<[f64; 2]>,
+        horizontal_m: f64,
+        climb_m: f64,
+    ) -> Option<Motion> {
+        match dir {
+            None => self.vertical_motion(air, climb_m),
+            Some(d) => self.track_motion(air, d, horizontal_m, climb_m),
+        }
+    }
+
+    fn vertical_motion(&self, air: Air, climb_m: f64) -> Option<Motion> {
+        let rate = if climb_m >= 0.0 {
+            self.max_climb_ms
+        } else {
+            self.max_descent_ms
         };
+        let t = climb_m.abs() / rate;
+        let va = air.u.hypot(air.v);
+        let vz = climb_m / t.max(1e-9);
+        if !self.has_thrust(va, vz, air.density) {
+            return None;
+        }
+        Some(Motion {
+            airspeed_ms: va,
+            ground_speed_ms: 0.0,
+            climb_ms: vz,
+            time_s: t,
+            power_w: self.power(air, va, vz),
+            tailwind_ms: 0.0,
+            crosswind_ms: va,
+        })
+    }
+
+    fn power(&self, air: Air, va: f64, vz: f64) -> f64 {
+        self.level_power(va, air.density) * self.gust_factor(air, va) + self.climb_power(vz)
+    }
+
+    /// Tries every airspeed, heading downwind or (in a tailwind stronger than the aircraft)
+    /// upwind while drifting forward slowly, e.g. to keep a climb rate.
+    fn track_motion(
+        &self,
+        air: Air,
+        d: [f64; 2],
+        horizontal_m: f64,
+        climb_m: f64,
+    ) -> Option<Motion> {
         // Wind along the track (tailwind positive) and across it.
         let along = air.u * d[0] + air.v * d[1];
         let cross = (air.v * d[0] - air.u * d[1]).abs();
-        let mut best: Option<Cost> = None;
+        let mut best: Option<Motion> = None;
         let mut va = self.min_airspeed_ms;
         while va <= self.max_airspeed_ms + 1e-9 {
-            // Air speed along the track: forward, or backward into a tailwind stronger than the
-            // aircraft (heading upwind and drifting forward slowly, e.g. to keep a climb rate).
-            let along_air = if va > cross {
-                (va * va - cross * cross).sqrt()
-            } else {
-                -1.0
-            };
-            for ground in [along + along_air, along - along_air] {
-                if along_air < 0.0 || ground <= 0.5 {
-                    continue;
-                }
-                let t = horizontal_m / ground;
-                let vz = climb_m / t;
-                if vz <= self.max_climb_ms
-                    && -vz <= self.max_descent_ms
-                    && self.has_thrust(va, vz, rho)
-                {
-                    let p = self.level_power(va, rho) * self.gust_factor(air, va)
-                        + self.climb_power(vz);
-                    let energy = p * t;
-                    if best.is_none_or(|b| energy < b.energy_j) {
-                        best = Some(Cost {
-                            energy_j: energy,
-                            time_s: t,
-                            distance_m: horizontal_m.hypot(climb_m),
-                            headwind_m: -along * t,
-                            density_s: rho * t,
-                            max_crosswind_ms: cross,
-                        });
+            if va > cross {
+                let along_air = (va * va - cross * cross).sqrt();
+                for ground in [along + along_air, along - along_air] {
+                    let candidate = Motion {
+                        airspeed_ms: va,
+                        ground_speed_ms: ground,
+                        climb_ms: 0.0,
+                        time_s: 0.0,
+                        power_w: 0.0,
+                        tailwind_ms: along,
+                        crosswind_ms: cross,
+                    };
+                    if let Some(m) = self.fly_at(air, candidate, horizontal_m, climb_m) {
+                        if best.is_none_or(|b| m.energy_j() < b.energy_j()) {
+                            best = Some(m);
+                        }
                     }
                 }
             }
             va += self.airspeed_step_ms;
         }
         best
+    }
+
+    /// Completes `m` (airspeed and ground speed set) for the piece, if it can be flown.
+    fn fly_at(&self, air: Air, mut m: Motion, horizontal_m: f64, climb_m: f64) -> Option<Motion> {
+        if m.ground_speed_ms <= 0.5 {
+            return None;
+        }
+        m.time_s = horizontal_m / m.ground_speed_ms;
+        m.climb_ms = climb_m / m.time_s;
+        let feasible = m.climb_ms <= self.max_climb_ms
+            && -m.climb_ms <= self.max_descent_ms
+            && self.has_thrust(m.airspeed_ms, m.climb_ms, air.density);
+        m.power_w = self.power(air, m.airspeed_ms, m.climb_ms);
+        feasible.then_some(m)
+    }
+}
+
+/// How a piece of path is flown.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Motion {
+    pub airspeed_ms: f64,
+    /// Speed along the track over the ground (0 when climbing or descending vertically).
+    pub ground_speed_ms: f64,
+    pub climb_ms: f64,
+    pub time_s: f64,
+    pub power_w: f64,
+    /// Wind along the track (positive behind the aircraft) and across it.
+    pub tailwind_ms: f64,
+    pub crosswind_ms: f64,
+}
+
+impl Motion {
+    fn energy_j(&self) -> f64 {
+        self.power_w * self.time_s
     }
 }
 
@@ -801,6 +863,145 @@ fn reparent(nodes: &mut [Node], child: usize, parent: usize, cost: f64) {
     }
 }
 
+/// Steady flight over one piece of the planned mission, for sizing an aircraft to fly it.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct FlightSample {
+    /// Leg index; the takeoff belongs to the first leg and the landing to the last.
+    pub leg: usize,
+    /// Start of the piece, in seconds after takeoff, and its duration.
+    pub t_s: f64,
+    pub dt_s: f64,
+    pub lat: f64,
+    pub lon: f64,
+    pub alt_msl_m: f64,
+    pub agl_m: f64,
+    /// Direction the aircraft faces, in degrees clockwise from north.
+    pub heading_deg: f64,
+    /// Velocity relative to the air, toward the east and north, m/s.
+    pub air_e_ms: f64,
+    pub air_n_ms: f64,
+    pub climb_ms: f64,
+    pub wind_e_ms: f64,
+    pub wind_n_ms: f64,
+    pub gust_ms: f64,
+    pub air_density: f64,
+}
+
+/// A trip's flight plan and the mission samples it is flown with.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlannedTrip {
+    pub plan: FlightPlan,
+    pub samples: Vec<FlightSample>,
+}
+
+/// Compass heading of an east/north direction, in degrees clockwise from north.
+pub fn heading_of(d: [f64; 2]) -> f64 {
+    d[0].atan2(d[1]).to_degrees().rem_euclid(360.0)
+}
+
+/// The straight lines flown on a mission: a vertical takeoff to the first waypoint, every leg's
+/// path, and a vertical landing from the last waypoint.
+fn mission_edges(legs: &[Vec<P3>], ground: impl Fn(P3) -> f64) -> Vec<(usize, P3, P3)> {
+    let (Some(first), Some(last)) = (
+        legs.first().and_then(|l| l.first()),
+        legs.last().and_then(|l| l.last()),
+    ) else {
+        return Vec::new();
+    };
+    let mut edges = vec![(0, [first[0], first[1], ground(*first)], *first)];
+    for (k, path) in legs.iter().enumerate() {
+        edges.extend(path.windows(2).map(|w| (k, w[0], w[1])));
+    }
+    edges.push((legs.len() - 1, *last, [last[0], last[1], ground(*last)]));
+    edges
+}
+
+/// Heading of the first horizontal move, or north.
+fn first_heading(legs: &[Vec<P3>]) -> f64 {
+    let points: Vec<P3> = legs.iter().flatten().copied().collect();
+    points
+        .windows(2)
+        .find_map(|w| {
+            let d = [w[1][0] - w[0][0], w[1][1] - w[0][1]];
+            (d[0].hypot(d[1]) > 1e-6).then(|| heading_of(d))
+        })
+        .unwrap_or(0.0)
+}
+
+fn assign_times(samples: &mut [FlightSample]) {
+    let mut t = 0.0;
+    for s in samples {
+        s.t_s = t;
+        t += s.dt_s;
+    }
+}
+
+impl<E: Environment> Planner<'_, E> {
+    /// Mission samples along the straight line `a`-`b`, each at most `MISSION_SAMPLE_M` long.
+    /// A vertical line keeps `heading_deg`.
+    pub fn edge_samples(
+        &self,
+        frame: LocalFrame,
+        leg: usize,
+        (a, b): (P3, P3),
+        heading_deg: f64,
+    ) -> Option<Vec<FlightSample>> {
+        let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let horizontal = d[0].hypot(d[1]);
+        let pieces = ((horizontal.hypot(d[2]) / MISSION_SAMPLE_M).ceil() as usize).max(1);
+        let dir = (horizontal > 1e-6).then(|| [d[0] / horizontal, d[1] / horizontal]);
+        let heading = dir.map_or(heading_deg, heading_of);
+        let n = pieces as f64;
+        (0..pieces)
+            .map(|k| {
+                let p = lerp(a, b, (k as f64 + 0.5) / n);
+                let agl = p[2] - self.env.ground_m(p[0], p[1]);
+                let air = self.env.air(p, agl.max(0.0));
+                let m = self.aircraft.motion(air, dir, horizontal / n, d[2] / n)?;
+                let ground = dir.map_or([0.0; 2], |d| d.map(|c| c * m.ground_speed_ms));
+                let (lat, lon) = frame.to_geo(p[0], p[1]);
+                Some(FlightSample {
+                    leg,
+                    t_s: 0.0,
+                    dt_s: m.time_s,
+                    lat,
+                    lon,
+                    alt_msl_m: p[2],
+                    agl_m: agl,
+                    heading_deg: heading,
+                    air_e_ms: ground[0] - air.u,
+                    air_n_ms: ground[1] - air.v,
+                    climb_ms: m.climb_ms,
+                    wind_e_ms: air.u,
+                    wind_n_ms: air.v,
+                    gust_ms: air.gust,
+                    air_density: air.density,
+                })
+            })
+            .collect()
+    }
+
+    /// The whole mission from takeoff to landing as steady-flight samples, timed from takeoff.
+    pub fn mission_samples(
+        &self,
+        frame: LocalFrame,
+        legs: &[Vec<P3>],
+    ) -> Option<Vec<FlightSample>> {
+        let mut heading = first_heading(legs);
+        let mut samples = Vec::new();
+        for (leg, a, b) in mission_edges(legs, |p| self.env.ground_m(p[0], p[1])) {
+            let mut edge = self.edge_samples(frame, leg, (a, b), heading)?;
+            if let Some(last) = edge.last() {
+                heading = last.heading_deg;
+            }
+            samples.append(&mut edge);
+        }
+        samples.retain(|s| s.dt_s > 0.0);
+        assign_times(&mut samples);
+        Some(samples)
+    }
+}
+
 fn seed(id: &str, leg: usize) -> u64 {
     // FNV-1a, so plans are repeatable for the same trip and weather.
     id.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
@@ -811,7 +1012,11 @@ fn seed(id: &str, leg: usize) -> u64 {
 const J_PER_WH: f64 = 3600.0;
 
 /// Plans every leg of the trip for departure at `departure` (seconds since 1970-01-01 UTC).
-pub fn plan_trip(trip: &Trip, weather: &TripWeather, departure: i64) -> Result<FlightPlan, String> {
+pub fn plan_trip(
+    trip: &Trip,
+    weather: &TripWeather,
+    departure: i64,
+) -> Result<PlannedTrip, String> {
     let bbox = trip
         .bounding_box
         .ok_or("Draw a bounding box for the trip first")?;
@@ -843,6 +1048,7 @@ pub fn plan_trip(trip: &Trip, weather: &TripWeather, departure: i64) -> Result<F
     };
 
     let mut legs = Vec::new();
+    let mut paths = Vec::new();
     for (k, pair) in trip.waypoints.windows(2).enumerate() {
         let (start, goal) = (point(&pair[0]), point(&pair[1]));
         let cfg = RrtConfig {
@@ -882,11 +1088,18 @@ pub fn plan_trip(trip: &Trip, weather: &TripWeather, departure: i64) -> Result<F
             max_crosswind_ms: cost.max_crosswind_ms,
             mean_air_density: cost.density_s / time,
         });
+        paths.push(path);
     }
-    Ok(FlightPlan {
-        departure: iso(departure),
-        weather_valid_at: iso(valid_at),
-        legs,
+    let samples = planner
+        .mission_samples(frame, &paths)
+        .ok_or("The takeoff or landing cannot be flown in this wind")?;
+    Ok(PlannedTrip {
+        plan: FlightPlan {
+            departure: iso(departure),
+            weather_valid_at: iso(valid_at),
+            legs,
+        },
+        samples,
     })
 }
 
@@ -1087,7 +1300,8 @@ mod tests {
             },
         ];
         trip.bounding_box = Some(bbox);
-        let plan = plan_trip(&trip, &weather, weather.grid.times[0] + 600).unwrap();
+        let planned = plan_trip(&trip, &weather, weather.grid.times[0] + 600).unwrap();
+        let plan = planned.plan;
         assert_eq!(plan.legs.len(), 1);
         let leg = &plan.legs[0];
         assert!(leg.energy_wh > 0.0 && leg.duration_s > 0.0);
@@ -1109,5 +1323,37 @@ mod tests {
             ..bbox
         });
         assert!(plan_trip(&other, &weather, 0).is_err());
+
+        // Mission samples: a vertical takeoff, the leg and a vertical landing, timed from takeoff.
+        let samples = planned.samples;
+        let (first, last) = (samples[0], *samples.last().unwrap());
+        assert!(first.climb_ms > 0.0 && first.agl_m < WAYPOINT_AGL_M);
+        assert!(last.climb_ms < 0.0 && last.agl_m < WAYPOINT_AGL_M);
+        assert_eq!(first.t_s, 0.0);
+        assert!(samples
+            .windows(2)
+            .all(|w| (w[1].t_s - w[0].t_s - w[0].dt_s).abs() < 1e-9));
+        let flown: f64 = samples.iter().map(|s| s.dt_s).sum();
+        let vertical = WAYPOINT_AGL_M / 3.0 + WAYPOINT_AGL_M / 2.0;
+        assert!((flown - leg.duration_s - vertical).abs() < 1.0, "{flown}");
+        let mid = samples[samples.len() / 2];
+        // Facing north-east, with the eastward wind behind.
+        assert!((mid.heading_deg - 45.0).abs() < 20.0, "{}", mid.heading_deg);
+        assert_eq!(mid.wind_e_ms, 5.0);
+        assert!(mid.air_e_ms.hypot(mid.air_n_ms) > 0.0);
+    }
+
+    #[test]
+    fn mission_edges_add_takeoff_and_landing() {
+        let legs = vec![
+            vec![[0.0, 0.0, 50.0], [100.0, 0.0, 60.0]],
+            vec![[100.0, 0.0, 60.0], [100.0, 100.0, 50.0]],
+        ];
+        let edges = mission_edges(&legs, |_| 10.0);
+        assert_eq!(edges.len(), 4);
+        assert_eq!(edges[0], (0, [0.0, 0.0, 10.0], [0.0, 0.0, 50.0]));
+        assert_eq!(edges[3], (1, [100.0, 100.0, 50.0], [100.0, 100.0, 10.0]));
+        assert!((first_heading(&legs) - 90.0).abs() < 1e-9);
+        assert!(mission_edges(&[], |_| 0.0).is_empty());
     }
 }
