@@ -9,8 +9,10 @@ mod coords;
 #[path = "../../src/trips.rs"]
 mod trips;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use std::io::Write;
@@ -183,6 +185,23 @@ async fn delete_trip(
         .await
 }
 
+/// Refuses requests that the browser marks as coming from another origin, so other web pages
+/// cannot read or change trips (for example through the `dx serve` proxy).
+async fn same_origin_only(request: Request, next: Next) -> Response {
+    let cross_origin = request
+        .headers()
+        .get("sec-fetch-site")
+        .is_some_and(|site| site != "same-origin" && site != "none");
+    if cross_origin {
+        return (
+            StatusCode::FORBIDDEN,
+            "Cross-origin requests are not allowed",
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
+
 fn app(data_file: PathBuf, static_dir: Option<PathBuf>) -> Router {
     let store = Arc::new(Store {
         path: data_file,
@@ -194,7 +213,8 @@ fn app(data_file: PathBuf, static_dir: Option<PathBuf>) -> Router {
             "/api/trips/{id}",
             get(get_trip).put(update_trip).delete(delete_trip),
         )
-        .with_state(store);
+        .with_state(store)
+        .layer(middleware::from_fn(same_origin_only));
     match static_dir {
         Some(dir) => {
             let index = ServeFile::new(dir.join("index.html"));
@@ -321,6 +341,28 @@ mod tests {
 
         let on_disk = trips::from_json(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!(on_disk, vec![a2]);
+    }
+
+    #[tokio::test]
+    async fn rejects_cross_origin_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app(dir.path().join("trips.json"), None);
+        for (site, expected) in [
+            ("cross-site", StatusCode::FORBIDDEN),
+            ("same-site", StatusCode::FORBIDDEN),
+            ("same-origin", StatusCode::OK),
+        ] {
+            let req = Request::builder()
+                .uri("/api/trips")
+                .header("sec-fetch-site", site)
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                app.clone().oneshot(req).await.unwrap().status(),
+                expected,
+                "{site}"
+            );
+        }
     }
 
     #[tokio::test]
