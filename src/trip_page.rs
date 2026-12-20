@@ -134,7 +134,7 @@ pub fn TripData() -> Element {
 
     let on_map_click = use_callback(move |wp: Waypoint| {
         let current = *mode.peek();
-        if current == ClickMode::Off || draft.peek().is_none() {
+        if current == ClickMode::Off || !*dialog_open.peek() || draft.peek().is_none() {
             return;
         }
         draft.with_mut(|d| {
