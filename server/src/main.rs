@@ -13,6 +13,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::get;
 use axum::{Json, Router};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -49,14 +50,25 @@ impl Store {
         }
     }
 
-    /// Writes to a temporary file and renames it, so a crash never leaves a half-written file.
+    /// Writes to a temporary file, syncs it and renames it over the trips file, so a crash leaves
+    /// either the old or the new file and an acknowledged save survives power loss.
     fn save(&self, trips: &[Trip]) -> ApiResult<()> {
-        if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).map_err(internal)?;
-        }
+        let dir = match self.path.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d,
+            _ => std::path::Path::new("."),
+        };
+        std::fs::create_dir_all(dir).map_err(internal)?;
         let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, trips::to_json(trips)).map_err(internal)?;
-        std::fs::rename(&tmp, &self.path).map_err(internal)
+        let mut file = std::fs::File::create(&tmp).map_err(internal)?;
+        file.write_all(trips::to_json(trips).as_bytes())
+            .and_then(|_| file.sync_all())
+            .map_err(internal)?;
+        std::fs::rename(&tmp, &self.path).map_err(internal)?;
+        #[cfg(unix)]
+        std::fs::File::open(dir)
+            .and_then(|d| d.sync_all())
+            .map_err(internal)?;
+        Ok(())
     }
 
     /// Runs `f` on the trips under the lock, saving them afterwards if `f` succeeds and `write` is set.
