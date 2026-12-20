@@ -1,8 +1,9 @@
 //! "Trip data" page: a dialog that records waypoints from map clicks, edits trips and their
 //! bounding boxes, and saves them through the trips server to one JSON file.
 
-use crate::cesium::{self, TripOverlay};
+use crate::cesium::{self, PathVertex, TripOverlay};
 use crate::coords::{self, LatLon};
+use crate::planning::{FlightPlan, WeatherSummary};
 use crate::trips::{self, BoundingBox, Trip, Waypoint};
 use crate::{api, storage, MapContext};
 use dioxus::prelude::*;
@@ -19,6 +20,8 @@ pub struct TripStore {
     /// Set while the trips server cannot be read; the list then shows the browser's copy.
     pub server_error: Signal<Option<String>>,
     pub dialog_open: Signal<bool>,
+    /// The last flight plan, with the trip it was planned for.
+    pub plan: Signal<Option<(Trip, FlightPlan)>>,
 }
 
 impl TripStore {
@@ -28,6 +31,7 @@ impl TripStore {
             draft: Signal::new(storage::load_draft()),
             server_error: Signal::new(None),
             dialog_open: Signal::new(true),
+            plan: Signal::new(None),
         });
         use_hook(move || spawn(store.reload()));
         use_effect(move || storage::save_trips(&store.trips.read()));
@@ -131,7 +135,34 @@ fn overlay_for(trip: &Trip) -> TripOverlay {
             })
             .collect(),
         bounding_box: trip.bounding_box.as_ref().and_then(|b| box_corners(b).ok()),
+        paths: Vec::new(),
     }
+}
+
+/// The plan, if it was made for the trip as it is now.
+fn plan_for(plan: &Option<(Trip, FlightPlan)>, trip: &Trip) -> Option<FlightPlan> {
+    plan.as_ref()
+        .filter(|(t, _)| {
+            t.id == trip.id && t.waypoints == trip.waypoints && t.bounding_box == trip.bounding_box
+        })
+        .map(|(_, p)| p.clone())
+}
+
+fn plan_paths(plan: &FlightPlan) -> Vec<Vec<PathVertex>> {
+    plan.legs
+        .iter()
+        .map(|leg| {
+            leg.points
+                .iter()
+                .map(|p| PathVertex {
+                    lat: p.lat,
+                    lon: p.lon,
+                    ground_m: p.ground_m,
+                    height_m: p.ground_m + p.height_agl_m,
+                })
+                .collect()
+        })
+        .collect()
 }
 
 /// The trip's bounding box: 1 km beyond its outermost waypoints, once it has enough of them.
@@ -167,6 +198,7 @@ pub fn TripData() -> Element {
     let mut trips = store.trips;
     let mut draft = store.draft;
     let server_error = store.server_error;
+    let plan = store.plan;
     let mut dialog_open = store.dialog_open;
     let mut click_handler = map.click_handler;
     let mut crosshair = map.crosshair;
@@ -193,7 +225,17 @@ pub fn TripData() -> Element {
     use_effect(move || crosshair.set(dialog_open() && mode() != ClickMode::Off));
     use_effect(move || storage::save_draft(draft.read().as_ref()));
     use_effect(move || {
-        let overlay = draft.read().as_ref().map(overlay_for).unwrap_or_default();
+        let overlay = draft
+            .read()
+            .as_ref()
+            .map(|d| {
+                let mut overlay = overlay_for(d);
+                if let Some(p) = plan_for(&plan.read(), d) {
+                    overlay.paths = plan_paths(&p);
+                }
+                overlay
+            })
+            .unwrap_or_default();
         if let Err(e) = cesium::set_trip_overlay(&overlay) {
             status.set(Some(format!("Could not draw the trip: {e}")));
         }
@@ -324,6 +366,9 @@ pub fn TripData() -> Element {
     let saved = trips();
     let current = draft();
     let editing_id = current.as_ref().map(|t| t.id.clone());
+    let is_saved = current
+        .as_ref()
+        .is_some_and(|d| saved.iter().any(|t| t.id == d.id) && !has_unsaved_changes(&saved, d));
 
     rsx! {
         section { class: "panel dialog", role: "dialog", aria_label: "Trip data",
@@ -389,7 +434,7 @@ pub fn TripData() -> Element {
                     },
                     Some(trip) => rsx! {
                         TripEditor {
-                            trip,
+                            trip: trip.clone(),
                             mode: mode(),
                             on_name: move |name: String| draft.with_mut(|d| {
                                 if let Some(t) = d {
@@ -422,6 +467,7 @@ pub fn TripData() -> Element {
                             on_save: save_trip,
                             on_close: close_editor,
                         }
+                        FlightPanel { trip, saved: is_saved }
                     },
                 }
             }
@@ -534,6 +580,197 @@ fn TripEditor(
                 "Save trip"
             }
             button { onclick: move |_| on_close.call(()), "Close editor" }
+        }
+    }
+}
+
+/// "06:00Z" from an ISO 8601 UTC time.
+fn hour_utc(iso: &str) -> String {
+    format!("{}Z", iso.get(11..16).unwrap_or(iso))
+}
+
+fn weather_text(w: &WeatherSummary) -> String {
+    let valid = match (w.valid_times.first(), w.valid_times.last()) {
+        (Some(a), Some(b)) => format!(", valid {}–{}", hour_utc(a), hour_utc(b)),
+        _ => String::new(),
+    };
+    let pressure = match (w.pressure_levels_hpa.first(), w.pressure_levels_hpa.last()) {
+        (Some(a), Some(b)) => format!(
+            "; {} pressure levels {a:.0}–{b:.0} hPa",
+            w.pressure_levels_hpa.len()
+        ),
+        _ => String::new(),
+    };
+    format!(
+        "RRFS run {} {}{valid}{pressure}; terrain {:.0} m; {:.1} MB Zarr",
+        w.cycle.get(0..10).unwrap_or(&w.cycle),
+        hour_utc(&w.cycle),
+        w.terrain_resolution_m,
+        w.size_bytes as f64 / 1e6,
+    )
+}
+
+fn duration_text(seconds: f64) -> String {
+    let s = seconds.round() as i64;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// Weather download and RRT* flight planning for a saved trip.
+#[component]
+fn FlightPanel(trip: Trip, saved: bool) -> Element {
+    let store = use_context::<TripStore>();
+    let mut plan = store.plan;
+    let mut busy = use_signal(|| None::<&'static str>);
+    let mut error = use_signal(|| None::<String>);
+    let id = trip.id.clone();
+    let bbox = trip.bounding_box;
+    let mut weather = use_resource(use_reactive!(|(id, bbox, saved)| async move {
+        // The server removes the weather when a saved trip's box changes.
+        let _ = bbox;
+        if saved {
+            api::get_weather(&id).await
+        } else {
+            Ok(None)
+        }
+    }));
+
+    let get_weather = {
+        let id = trip.id.clone();
+        move |_| {
+            let id = id.clone();
+            async move {
+                busy.set(Some("Downloading the RRFS forecast and terrain…"));
+                error.set(None);
+                let result = api::download_weather(&id).await;
+                busy.set(None);
+                match result {
+                    Ok(_) => {
+                        // A plan made with the previous forecast no longer applies.
+                        if plan.peek().as_ref().is_some_and(|(t, _)| t.id == id) {
+                            plan.set(None);
+                        }
+                        weather.restart();
+                    }
+                    Err(e) => error.set(Some(e)),
+                }
+            }
+        }
+    };
+    let plan_flight = {
+        let trip = trip.clone();
+        move |_| {
+            let trip = trip.clone();
+            async move {
+                busy.set(Some("Planning energy-optimal paths with RRT*…"));
+                error.set(None);
+                let result = api::plan_flight(&trip.id).await;
+                busy.set(None);
+                match result {
+                    Ok(p) => plan.set(Some((trip, p))),
+                    Err(e) => error.set(Some(e)),
+                }
+            }
+        }
+    };
+
+    let state = weather.read().clone();
+    let has_weather = matches!(state, Some(Ok(Some(_))));
+    let current = plan_for(&plan.read(), &trip);
+    let working = busy().is_some();
+
+    rsx! {
+        div { class: "section-title",
+            span { "Flight planning" }
+        }
+        if trip.bounding_box.is_none() {
+            p { class: "muted", "Draw a bounding box and save the trip to plan flights." }
+        } else if !saved {
+            p { class: "muted", "Save the trip to get weather and plan flights." }
+        } else {
+            match state {
+                None => rsx! { p { class: "muted", "Checking for weather…" } },
+                Some(Err(e)) => rsx! { div { class: "error", "{e}" } },
+                Some(Ok(None)) => rsx! { p { class: "muted", "No weather downloaded for this trip yet." } },
+                Some(Ok(Some(w))) => rsx! { p { class: "muted", title: "{w.store}", {weather_text(&w)} } },
+            }
+            div { class: "row",
+                button {
+                    disabled: working,
+                    title: "Download RRFS wind, gusts, pressure, temperature and humidity for the bounding box",
+                    onclick: get_weather,
+                    if has_weather { "Update weather" } else { "Get weather" }
+                }
+                button {
+                    class: "primary",
+                    disabled: working || !has_weather,
+                    title: "Plan the lowest-energy path for each leg, departing now",
+                    onclick: plan_flight,
+                    "Plan path"
+                }
+            }
+            if let Some(b) = busy() {
+                p { class: "hint", role: "status", "{b}" }
+            }
+            if let Some(e) = error() {
+                div { class: "error", "{e}" }
+            }
+            if let Some(p) = current {
+                PlanTable { plan: p }
+            }
+        }
+    }
+}
+
+#[component]
+fn PlanTable(plan: FlightPlan) -> Element {
+    let direct: Option<f64> = plan.legs.iter().map(|l| l.direct_energy_wh).sum();
+    rsx! {
+        p { class: "muted",
+            "Departing {hour_utc(&plan.departure)}, weather valid {hour_utc(&plan.weather_valid_at)}. "
+            "Heights 30–120 m above ground."
+        }
+        table { class: "plan",
+            thead {
+                tr {
+                    th { "Leg" }
+                    th { title: "Battery energy", "Wh" }
+                    th { title: "Flight time (min:s)", "Time" }
+                    th { title: "Path length", "km" }
+                    th { title: "Mean headwind (negative is tailwind), m/s", "Head" }
+                    th { title: "Largest crosswind, m/s", "Cross" }
+                    th { title: "Mean air density, kg/m³", "ρ" }
+                }
+            }
+            tbody {
+                for leg in plan.legs.iter() {
+                    tr { key: "{leg.from}",
+                        td { "{leg.from + 1}→{leg.from + 2}" }
+                        td { "{leg.energy_wh:.1}" }
+                        td { {duration_text(leg.duration_s)} }
+                        td { "{leg.distance_m / 1000.0:.2}" }
+                        td { "{leg.mean_headwind_ms:+.1}" }
+                        td { "{leg.max_crosswind_ms:.1}" }
+                        td { "{leg.mean_air_density:.3}" }
+                    }
+                }
+            }
+            tfoot {
+                tr {
+                    td { "Total" }
+                    td { "{plan.total_energy_wh():.1}" }
+                    td { {duration_text(plan.total_duration_s())} }
+                    td { "{plan.legs.iter().map(|l| l.distance_m).sum::<f64>() / 1000.0:.2}" }
+                    td {}
+                    td {}
+                    td {}
+                }
+            }
+        }
+        p { class: "muted",
+            match direct {
+                Some(d) => format!("Straight lines at 50 m above the waypoints would use {d:.1} Wh."),
+                None => "A straight line is not flyable on every leg (terrain, height limits or wind).".to_string(),
+            }
         }
     }
 }

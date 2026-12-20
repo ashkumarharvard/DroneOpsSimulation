@@ -124,7 +124,7 @@ pub fn centroid(waypoints: &[Waypoint]) -> Option<LatLon> {
 }
 
 /// Meters per degree of latitude and of longitude at `lat` on the WGS84 ellipsoid.
-fn meters_per_degree(lat: f64) -> (f64, f64) {
+pub fn meters_per_degree(lat: f64) -> (f64, f64) {
     let rad = std::f64::consts::PI / 180.0;
     let lat = lat * rad;
     let s = 1.0 - WGS84_E2 * lat.sin().powi(2);
@@ -133,7 +133,7 @@ fn meters_per_degree(lat: f64) -> (f64, f64) {
     (meridional * rad, prime_vertical * lat.cos() * rad)
 }
 
-fn wrap_lon(lon: f64) -> f64 {
+pub fn wrap_lon(lon: f64) -> f64 {
     (lon + 540.0).rem_euclid(360.0) - 180.0
 }
 

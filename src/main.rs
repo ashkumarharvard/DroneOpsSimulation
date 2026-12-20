@@ -1,6 +1,7 @@
 mod api;
 mod cesium;
 mod coords;
+mod planning;
 mod storage;
 mod trip_page;
 mod trips;
