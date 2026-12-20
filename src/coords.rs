@@ -19,13 +19,13 @@ enum Axis {
 /// `40.7484 -73.9857` or `73.9857W 40.7484N`.
 pub fn parse_lat_lon(input: &str) -> Result<LatLon, String> {
     let normalized = input.replace([',', ';', '°'], " ");
-    let parts: Vec<&str> = normalized.split_whitespace().collect();
+    let parts = join_hemisphere_letters(normalized.split_whitespace());
     if parts.len() != 2 {
         return Err("Enter latitude and longitude, e.g. 40.7484, -73.9857".into());
     }
 
-    let a = parse_component(parts[0])?;
-    let b = parse_component(parts[1])?;
+    let a = parse_component(&parts[0])?;
+    let b = parse_component(&parts[1])?;
     let (lat, lon) = match (a.1, b.1) {
         (Some(Axis::Lon), Some(Axis::Lat)) | (Some(Axis::Lon), None) | (None, Some(Axis::Lat)) => {
             (b.0, a.0)
@@ -43,6 +43,32 @@ pub fn parse_lat_lon(input: &str) -> Result<LatLon, String> {
         return Err(format!("Longitude {lon} is out of range (-180 to 180)"));
     }
     Ok(LatLon { lat, lon })
+}
+
+/// Attaches standalone hemisphere letters to their number, so `40.7 N 73.9 W` and `N 40.7 W 73.9`
+/// become `40.7N 73.9W` and `N40.7 W73.9`.
+fn join_hemisphere_letters<'a>(tokens: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let is_letter = |t: &str| matches!(t.to_ascii_uppercase().as_str(), "N" | "S" | "E" | "W");
+    let tokens: Vec<&str> = tokens.collect();
+    let letter_first = tokens.first().is_some_and(|t| is_letter(t));
+    let mut joined: Vec<String> = Vec::new();
+    let mut pending_prefix: Option<&str> = None;
+    for token in tokens {
+        if is_letter(token) {
+            match joined.last_mut() {
+                Some(prev) if !letter_first => prev.push_str(token),
+                _ => pending_prefix = Some(token),
+            }
+        } else if let Some(prefix) = pending_prefix.take() {
+            joined.push(format!("{prefix}{token}"));
+        } else {
+            joined.push(token.to_string());
+        }
+    }
+    if let Some(prefix) = pending_prefix {
+        joined.push(prefix.to_string());
+    }
+    joined
 }
 
 fn parse_component(token: &str) -> Result<(f64, Option<Axis>), String> {
@@ -113,6 +139,9 @@ mod tests {
         assert_eq!(ok("N40.7484, W73.9857"), expected);
         assert_eq!(ok("73.9857W 40.7484N"), expected);
         assert_eq!(ok("73.9857w, 40.7484"), expected);
+        assert_eq!(ok("40.748400° N, 73.985700° W"), expected);
+        assert_eq!(ok("40.7484 N 73.9857 W"), expected);
+        assert_eq!(ok("N 40.7484, W 73.9857"), expected);
         assert_eq!(
             ok("33.8688S 151.2093E"),
             LatLon {
@@ -126,7 +155,7 @@ mod tests {
     fn rejects_bad_input() {
         for input in [
             "", "40.7", "1 2 3", "abc, def", "91, 0", "0, 181", "40N 50S", "-40N 50E", "NaN, 0",
-            "inf, 0",
+            "inf, 0", "N, W",
         ] {
             assert!(parse_lat_lon(input).is_err(), "{input:?} should fail");
         }
