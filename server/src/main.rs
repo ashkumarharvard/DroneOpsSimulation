@@ -336,9 +336,20 @@ async fn plan_path(
     Path(id): Path<String>,
 ) -> ApiResult<Json<FlightPlan>> {
     let path = store.weather_path(&id)?;
-    let trip = store.trip(id).await?;
+    // Read under the trips lock, which weather downloads also write under, so the store is never
+    // read while it is being replaced.
+    let (trip, data) = store
+        .run(false, move |all| {
+            let trip = all
+                .iter()
+                .find(|t| t.id == id)
+                .cloned()
+                .ok_or_else(|| not_found(&id))?;
+            let data = weather::read_store(&path).map_err(|e| (StatusCode::CONFLICT, e))?;
+            Ok((trip, data))
+        })
+        .await?;
     tokio::task::spawn_blocking(move || {
-        let data = weather::read_store(&path)?;
         planner::plan_trip(&trip, &data, chrono::Utc::now().timestamp())
     })
     .await
