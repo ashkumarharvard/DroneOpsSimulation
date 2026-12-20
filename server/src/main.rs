@@ -350,7 +350,7 @@ async fn plan_path(
         })
         .await?;
     tokio::task::spawn_blocking(move || {
-        planner::plan_trip(&trip, &data, chrono::Utc::now().timestamp())
+        planner::plan_trip(&trip, &data, chrono::Utc::now().timestamp()).map(|p| p.plan)
     })
     .await
     .map_err(internal)?
