@@ -353,3 +353,23 @@ body,
   font-size: 12px;
   max-width: 420px;
 }
+
+.drone select {
+  background: rgba(20, 24, 31, 0.8);
+  color: inherit;
+  border: 1px solid #343b47;
+  border-radius: 6px;
+  padding: 5px 6px;
+}
+
+.drone .plan td:last-child {
+  text-align: right;
+}
+
+.drone .parts td:last-child {
+  white-space: normal;
+}
+
+.downloads a {
+  color: #8ab4ff;
+}
