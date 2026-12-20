@@ -15,7 +15,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use std::sync::Mutex;
 use tower_http::services::{ServeDir, ServeFile};
 use trips::{Trip, TripFile, FILE_FORMAT_VERSION};
 
@@ -33,15 +33,16 @@ fn not_found(id: &str) -> ApiError {
     (StatusCode::NOT_FOUND, format!("No trip with id \"{id}\""))
 }
 
-/// The trips file. Requests are serialized so each one sees the previous one's writes.
+/// The trips file. Each request runs to completion on a blocking thread while holding the lock,
+/// so a client that disconnects mid-request cannot leave a write running unguarded.
 struct Store {
     path: PathBuf,
     lock: Mutex<()>,
 }
 
 impl Store {
-    async fn load(&self) -> ApiResult<Vec<Trip>> {
-        match tokio::fs::read_to_string(&self.path).await {
+    fn load(&self) -> ApiResult<Vec<Trip>> {
+        match std::fs::read_to_string(&self.path) {
             Ok(text) => trips::from_json(&text).map_err(internal),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(e) => Err(internal(format!("{}: {e}", self.path.display()))),
@@ -49,15 +50,33 @@ impl Store {
     }
 
     /// Writes to a temporary file and renames it, so a crash never leaves a half-written file.
-    async fn save(&self, trips: &[Trip]) -> ApiResult<()> {
+    fn save(&self, trips: &[Trip]) -> ApiResult<()> {
         if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            tokio::fs::create_dir_all(dir).await.map_err(internal)?;
+            std::fs::create_dir_all(dir).map_err(internal)?;
         }
         let tmp = self.path.with_extension("json.tmp");
-        tokio::fs::write(&tmp, trips::to_json(trips))
-            .await
-            .map_err(internal)?;
-        tokio::fs::rename(&tmp, &self.path).await.map_err(internal)
+        std::fs::write(&tmp, trips::to_json(trips)).map_err(internal)?;
+        std::fs::rename(&tmp, &self.path).map_err(internal)
+    }
+
+    /// Runs `f` on the trips under the lock, saving them afterwards if `f` succeeds and `write` is set.
+    async fn run<T: Send + 'static>(
+        self: &Arc<Self>,
+        write: bool,
+        f: impl FnOnce(&mut Vec<Trip>) -> ApiResult<T> + Send + 'static,
+    ) -> ApiResult<T> {
+        let store = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _guard = store.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut all = store.load()?;
+            let result = f(&mut all)?;
+            if write {
+                store.save(&all)?;
+            }
+            Ok(result)
+        })
+        .await
+        .map_err(internal)?
     }
 }
 
@@ -67,10 +86,10 @@ fn validate(trip: &Trip) -> ApiResult<()> {
 }
 
 async fn list_trips(State(store): State<Arc<Store>>) -> ApiResult<Json<TripFile>> {
-    let _guard = store.lock.lock().await;
+    let trips = store.run(false, |all| Ok(std::mem::take(all))).await?;
     Ok(Json(TripFile {
         version: FILE_FORMAT_VERSION,
-        trips: store.load().await?,
+        trips,
     }))
 }
 
@@ -78,14 +97,15 @@ async fn get_trip(
     State(store): State<Arc<Store>>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Trip>> {
-    let _guard = store.lock.lock().await;
     store
-        .load()
-        .await?
-        .into_iter()
-        .find(|t| t.id == id)
+        .run(false, move |all| {
+            all.iter()
+                .find(|t| t.id == id)
+                .cloned()
+                .ok_or_else(|| not_found(&id))
+        })
+        .await
         .map(Json)
-        .ok_or_else(|| not_found(&id))
 }
 
 async fn create_trip(
@@ -93,17 +113,20 @@ async fn create_trip(
     Json(trip): Json<Trip>,
 ) -> ApiResult<(StatusCode, Json<Trip>)> {
     validate(&trip)?;
-    let _guard = store.lock.lock().await;
-    let mut all = store.load().await?;
-    if all.iter().any(|t| t.id == trip.id) {
-        return Err((
-            StatusCode::CONFLICT,
-            format!("A trip with id \"{}\" already exists", trip.id),
-        ));
-    }
-    all.push(trip.clone());
-    store.save(&all).await?;
-    Ok((StatusCode::CREATED, Json(trip)))
+    let saved = trip.clone();
+    store
+        .run(true, move |all| {
+            if all.iter().any(|t| t.id == trip.id) {
+                return Err((
+                    StatusCode::CONFLICT,
+                    format!("A trip with id \"{}\" already exists", trip.id),
+                ));
+            }
+            all.push(trip);
+            Ok(())
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(saved)))
 }
 
 async fn update_trip(
@@ -118,30 +141,34 @@ async fn update_trip(
         ));
     }
     validate(&trip)?;
-    let _guard = store.lock.lock().await;
-    let mut all = store.load().await?;
-    let existing = all
-        .iter_mut()
-        .find(|t| t.id == id)
-        .ok_or_else(|| not_found(&id))?;
-    *existing = trip.clone();
-    store.save(&all).await?;
-    Ok(Json(trip))
+    let saved = trip.clone();
+    store
+        .run(true, move |all| {
+            let existing = all
+                .iter_mut()
+                .find(|t| t.id == id)
+                .ok_or_else(|| not_found(&id))?;
+            *existing = trip;
+            Ok(())
+        })
+        .await?;
+    Ok(Json(saved))
 }
 
 async fn delete_trip(
     State(store): State<Arc<Store>>,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    let _guard = store.lock.lock().await;
-    let mut all = store.load().await?;
-    let before = all.len();
-    all.retain(|t| t.id != id);
-    if all.len() == before {
-        return Err(not_found(&id));
-    }
-    store.save(&all).await?;
-    Ok(StatusCode::NO_CONTENT)
+    store
+        .run(true, move |all| {
+            let before = all.len();
+            all.retain(|t| t.id != id);
+            if all.len() == before {
+                return Err(not_found(&id));
+            }
+            Ok(StatusCode::NO_CONTENT)
+        })
+        .await
 }
 
 fn app(data_file: PathBuf, static_dir: Option<PathBuf>) -> Router {
