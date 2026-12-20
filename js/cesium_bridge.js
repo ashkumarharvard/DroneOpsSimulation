@@ -14,6 +14,11 @@ let buildingTileset = null;
 let marker = null;
 let tripSource = null;
 let tripPositions = [];
+let overlayVersion = 0;
+
+// Largest plausible difference between Cesium terrain heights and heights above sea level (the
+// geoid separation is under 110 m everywhere).
+const MAX_GEOID_OFFSET_M = 150;
 
 function cesium() {
   const C = window.Cesium;
@@ -30,6 +35,7 @@ export function destroyViewer() {
   marker = null;
   tripSource = null;
   tripPositions = [];
+  overlayVersion++;
 }
 
 export async function initViewer(containerId, ionToken, onHover, onStatus, onClick) {
@@ -216,9 +222,52 @@ export async function setBuildingSource(source) {
   }
 }
 
-// overlay: { waypoints: [{lat, lon}], bounding_box: [{lat, lon} x4] | null }
+// Planned paths use heights above sea level; Cesium terrain may use heights above the WGS84
+// ellipsoid. Returns the median difference at the path vertices, or 0 if terrain is unavailable.
+async function terrainOffset(C, vertices) {
+  try {
+    const cartos = vertices.map((p) => C.Cartographic.fromDegrees(p.lon, p.lat));
+    const sampled = await C.sampleTerrainMostDetailed(viewer.terrainProvider, cartos);
+    const diffs = sampled
+      .map((c, i) => c.height - vertices[i].ground_m)
+      .filter(Number.isFinite)
+      .sort((a, b) => a - b);
+    const median = diffs.length ? diffs[Math.floor(diffs.length / 2)] : 0;
+    return Math.abs(median) <= MAX_GEOID_OFFSET_M ? median : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function addPaths(C, entities, paths, offset) {
+  for (const path of paths) {
+    entities.add({
+      polyline: {
+        positions: path.map((p) => C.Cartesian3.fromDegrees(p.lon, p.lat, p.height_m + offset)),
+        width: 6,
+        material: new C.PolylineGlowMaterialProperty({ glowPower: 0.25, color: C.Color.ORANGE }),
+      },
+    });
+    for (const p of path) {
+      entities.add({
+        polyline: {
+          positions: C.Cartesian3.fromDegreesArrayHeights([
+            p.lon, p.lat, p.ground_m + offset,
+            p.lon, p.lat, p.height_m + offset,
+          ]),
+          width: 1,
+          material: C.Color.ORANGE.withAlpha(0.7),
+        },
+      });
+    }
+  }
+}
+
+// overlay: { waypoints: [{lat, lon}], bounding_box: [{lat, lon} x4] | null,
+//            paths: [[{lat, lon, ground_m, height_m}]] }
 export function setTripOverlay(json) {
   if (!viewer) return;
+  const version = ++overlayVersion;
   const C = cesium();
   const overlay = JSON.parse(json);
   if (!tripSource) {
@@ -290,6 +339,14 @@ export function setTripOverlay(json) {
     });
   });
   entities.resumeEvents();
+
+  const paths = overlay.paths || [];
+  if (paths.length) {
+    terrainOffset(C, paths.flat()).then((offset) => {
+      if (version !== overlayVersion || !viewer) return;
+      addPaths(C, entities, paths, offset);
+    });
+  }
 }
 
 export function flyToTripOverlay() {

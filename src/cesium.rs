@@ -140,11 +140,22 @@ pub async fn set_building_source(source: BuildingSource) -> Result<(), String> {
         .map_err(js_error)
 }
 
-/// Trip geometry drawn on the map: numbered waypoints joined by a route, and an optional square.
+/// A point of a planned flight path, with heights above sea level.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct PathVertex {
+    pub lat: f64,
+    pub lon: f64,
+    pub ground_m: f64,
+    pub height_m: f64,
+}
+
+/// Trip geometry drawn on the map: numbered waypoints joined by a route, an optional square and
+/// planned flight paths.
 #[derive(Debug, Clone, PartialEq, Serialize, Default)]
 pub struct TripOverlay {
     pub waypoints: Vec<LatLon>,
     pub bounding_box: Option<[LatLon; 4]>,
+    pub paths: Vec<Vec<PathVertex>>,
 }
 
 pub fn set_trip_overlay(overlay: &TripOverlay) -> Result<(), String> {

@@ -50,6 +50,40 @@ Trip file format:
 
 `elevation_m` is the height of the clicked surface (terrain or 3D tiles), using the same datum as the hover readout. `bounding_box` is omitted when a trip has none.
 
+## Flight planning
+
+Once a saved trip has a bounding box, the editor's **Flight planning** section can:
+
+- **Get weather**: download the latest NOAA [RRFS](https://registry.opendata.aws/noaa-rrfs/) forecast (3 km CONUS grid, the next 3 hours) and terrain for the box into a Zarr store.
+- **Plan path**: plan the lowest-energy path for every leg with RRT*, departing now. Paths are drawn in orange in 3D, with lines down to the ground at each turn, and a table lists energy, time, distance, headwind, crosswind and air density per leg.
+
+Downloading weather replaces the trip's store. Changing a trip's bounding box or deleting the trip deletes its weather.
+
+**Weather store** (`data/weather/<trip-id>.zarr`, Zarr v3, zstd, one chunk per forecast hour). GRIB2 messages are fetched by byte range using the `.idx` inventories, decoded in Rust with [gribberish](https://crates.io/crates/gribberish), cropped to the box and written with [zarrs](https://crates.io/crates/zarrs):
+
+| Array | Dimensions | Source |
+| --- | --- | --- |
+| `u`, `v` (earth-relative wind) | time, height_above_ground (10–320 m), y, x | RRFS `2dfld` |
+| `gust`, `surface_pressure`, `surface_height`, `temperature_2m`, `specific_humidity_2m` | time, y, x | RRFS `2dfld` |
+| `geopotential_height`, `temperature`, `specific_humidity` | time, isobaric, y, x | RRFS `prslev` |
+| `terrain` | terrain_y, terrain_x | [AWS Terrain Tiles](https://registry.opendata.aws/terrain-tiles/), about 5–30 m |
+
+Only the pressure levels (every 25 hPa) from just below the ground to about 550 m above it are downloaded, chosen from the forecast surface pressure. A download takes about 10 s and the store is about 3 MB.
+
+**Planner** (`server/src/planner.rs`):
+
+- 3D RRT* inside the bounding box, between 30 and 120 m above the terrain; waypoints are at 50 m above ground. Paths are shortened afterwards where a straight segment uses no more energy.
+- Air density at the drone's altitude: pressure is interpolated log-linearly in height between the surface and the pressure levels, temperature and humidity linearly, then density = p / (R_d T_v).
+- Energy: the rotary-wing power model of Zeng et al. (2019) for a 2 kg quadcopter. Hover power grows as 1/√density, available thrust falls with density, and climbs add weight × climb rate. For each segment the airspeed is chosen to minimize energy given the headwind and crosswind; gusts above the mean wind add power, and segments that need more than 80% of the available thrust are rejected.
+
+Weather API:
+
+| Method | Path | Action |
+| --- | --- | --- |
+| `GET` | `/api/trips/{id}/weather` | Summary of the stored weather (404 if none) |
+| `POST` | `/api/trips/{id}/weather` | Download the weather for the trip's saved bounding box |
+| `POST` | `/api/trips/{id}/plan` | Plan every leg with the stored weather, departing now |
+
 ## Data sources
 
 | Data | With a Cesium ion token | Without a token |
@@ -90,7 +124,9 @@ Server settings: `DRONEOPS_DATA_FILE` (default `data/trips.json`), `DRONEOPS_ADD
 - `src/trips.rs`: trip model, JSON format and bounding-box geometry (unit tested).
 - `src/api.rs`: client for the trips API.
 - `src/storage.rs`: browser copy of the trips and of the unsaved draft.
+- `src/planning.rs`: weather summary and flight plan types shared with the server.
 - `server/`: trips server (axum) that stores all trips in one JSON file; reuses `src/trips.rs`.
+- `server/src/weather.rs`: RRFS download, GRIB2 decoding and the Zarr store; `server/src/terrain.rs`: terrain tiles; `server/src/planner.rs`: air density, power model and RRT*.
 - `src/coords.rs`: coordinate parsing and formatting (unit tested with `cargo test`).
 - `src/cesium.rs`: `wasm-bindgen` bindings to the Cesium bridge.
 - `js/cesium_bridge.js`: viewer setup, hover and click picking, fly-to, 3D tile loading and trip overlays. CesiumJS itself is loaded from a CDN in `index.html`.
